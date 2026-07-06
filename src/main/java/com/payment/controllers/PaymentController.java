@@ -8,7 +8,7 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
-import org.springframework.security.core.Authentication;
+import org.springframework.security.core.context.ReactiveSecurityContextHolder;
 import org.springframework.web.bind.annotation.*;
 import jakarta.validation.Valid;
 import io.swagger.v3.oas.annotations.tags.Tag;
@@ -17,6 +17,8 @@ import io.swagger.v3.oas.annotations.responses.ApiResponse;
 import io.swagger.v3.oas.annotations.Parameter;
 import io.github.resilience4j.ratelimiter.RequestNotPermitted;
 import io.github.resilience4j.ratelimiter.annotation.RateLimiter;
+
+import reactor.core.publisher.Mono;
 
 /**
  * REST Controller for payment operations.
@@ -43,10 +45,7 @@ public class PaymentController {
    *
    * @param request the payment creation request containing amount, currency, merchant, and
    *                description
-   * @param authentication the authenticated caller; its name is the JWT subject and becomes the
-   *                       payment's owner
-   * @return ResponseEntity with HTTP 201 (Created) status and the created payment
-   *         response
+   * @return a Mono emitting HTTP 201 (Created) with the created payment response
    */
   @PostMapping
   @Operation(summary = "Create a new payment", description = "Initiates a new payment transaction with the provided details. The payment is created in PENDING status and will be processed asynchronously.")
@@ -54,19 +53,18 @@ public class PaymentController {
   @ApiResponse(responseCode = "201", description = "Payment created successfully")
   @ApiResponse(responseCode = "400", description = "Invalid request payload (validation error)")
   @ApiResponse(responseCode = "500", description = "Internal server error")
-  public ResponseEntity<PaymentResponse> createPayment(
-      @Valid @RequestBody CreatePaymentRequest request, Authentication authentication) {
+  public Mono<ResponseEntity<PaymentResponse>> createPayment(@Valid @RequestBody CreatePaymentRequest request) {
     log.info("POST /api/v1/payments - Creating payment");
-    PaymentResponse response = paymentService.createPayment(request, authentication.getName());
-    return ResponseEntity.status(HttpStatus.CREATED).body(response);
+    return currentUserId()
+        .flatMap(ownerId -> paymentService.createPayment(request, ownerId))
+        .map(response -> ResponseEntity.status(HttpStatus.CREATED).body(response));
   }
 
   /**
    * Retrieves a payment by its ID.
    *
    * @param paymentId the unique identifier of the payment
-   * @param authentication the authenticated caller; only the payment's owner may read it
-   * @return ResponseEntity with HTTP 200 (OK) status and the payment details
+   * @return a Mono emitting HTTP 200 (OK) with the payment details
    */
   @GetMapping("/{paymentId}")
   @Operation(summary = "Retrieve a payment", description = "Fetches the details of a specific payment transaction by its unique identifier.")
@@ -74,21 +72,19 @@ public class PaymentController {
   @ApiResponse(responseCode = "403", description = "Payment belongs to a different user")
   @ApiResponse(responseCode = "404", description = "Payment not found")
   @ApiResponse(responseCode = "500", description = "Internal server error")
-  public ResponseEntity<PaymentResponse> getPayment(
-      @Parameter(description = "Unique identifier of the payment (UUID)") @PathVariable String paymentId,
-      Authentication authentication) {
+  public Mono<ResponseEntity<PaymentResponse>> getPayment(
+      @Parameter(description = "Unique identifier of the payment (UUID)") @PathVariable String paymentId) {
     log.info("GET /api/v1/payments/{} - Fetching payment", paymentId);
-    PaymentResponse response = paymentService.getPayment(paymentId, authentication.getName());
-    return ResponseEntity.ok(response);
+    return currentUserId()
+        .flatMap(requesterId -> paymentService.getPayment(paymentId, requesterId))
+        .map(ResponseEntity::ok);
   }
 
   /**
    * Confirms a pending payment.
    *
    * @param paymentId the unique identifier of the payment to confirm
-   * @param authentication the authenticated caller; only the payment's owner may confirm it
-   * @return ResponseEntity with HTTP 200 (OK) status and the updated payment
-   *         details
+   * @return a Mono emitting HTTP 200 (OK) with the updated payment details
    */
   @PostMapping("/{paymentId}/confirm")
   @Operation(summary = "Confirm a payment", description = "Transitions a PENDING payment to PROCESSING status. The payment will then be charged and processed asynchronously.")
@@ -97,21 +93,19 @@ public class PaymentController {
   @ApiResponse(responseCode = "404", description = "Payment not found")
   @ApiResponse(responseCode = "400", description = "Payment cannot be confirmed (invalid status)")
   @ApiResponse(responseCode = "500", description = "Internal server error")
-  public ResponseEntity<PaymentResponse> confirmPayment(
-      @Parameter(description = "Unique identifier of the payment (UUID)") @PathVariable String paymentId,
-      Authentication authentication) {
+  public Mono<ResponseEntity<PaymentResponse>> confirmPayment(
+      @Parameter(description = "Unique identifier of the payment (UUID)") @PathVariable String paymentId) {
     log.info("POST /api/v1/payments/{}/confirm - Confirming payment", paymentId);
-    PaymentResponse response = paymentService.confirmPayment(paymentId, authentication.getName());
-    return ResponseEntity.ok(response);
+    return currentUserId()
+        .flatMap(requesterId -> paymentService.confirmPayment(paymentId, requesterId))
+        .map(ResponseEntity::ok);
   }
 
   /**
    * Refunds a confirmed payment.
    *
    * @param paymentId the unique identifier of the payment to refund
-   * @param authentication the authenticated caller; only the payment's owner may refund it
-   * @return ResponseEntity with HTTP 200 (OK) status and the updated payment
-   *         details
+   * @return a Mono emitting HTTP 200 (OK) with the updated payment details
    */
   @PostMapping("/{paymentId}/refund")
   @Operation(summary = "Refund a payment", description = "Initiates a refund for a COMPLETED payment. The refund will be processed asynchronously and the payment status will transition to REFUNDED.")
@@ -120,12 +114,12 @@ public class PaymentController {
   @ApiResponse(responseCode = "404", description = "Payment not found")
   @ApiResponse(responseCode = "400", description = "Payment cannot be refunded (invalid status)")
   @ApiResponse(responseCode = "500", description = "Internal server error")
-  public ResponseEntity<PaymentResponse> refundPayment(
-      @Parameter(description = "Unique identifier of the payment (UUID)") @PathVariable String paymentId,
-      Authentication authentication) {
+  public Mono<ResponseEntity<PaymentResponse>> refundPayment(
+      @Parameter(description = "Unique identifier of the payment (UUID)") @PathVariable String paymentId) {
     log.info("POST /api/v1/payments/{}/refund - Refunding payment", paymentId);
-    PaymentResponse response = paymentService.refundPayment(paymentId, authentication.getName());
-    return ResponseEntity.ok(response);
+    return currentUserId()
+        .flatMap(requesterId -> paymentService.refundPayment(paymentId, requesterId))
+        .map(ResponseEntity::ok);
   }
 
   /**
@@ -137,13 +131,24 @@ public class PaymentController {
    * false 429 instead of surfacing as the real error.
    *
    * @param request the payment creation request
-   * @param authentication the authenticated caller
    * @param ex the rate limit exception
-   * @throws RateLimitExceededException when the rate limit is exceeded
+   * @return a Mono that errors with {@link RateLimitExceededException}
    */
-  public ResponseEntity<PaymentResponse> createPaymentFallback(
-      CreatePaymentRequest request, Authentication authentication, RequestNotPermitted ex) {
+  public Mono<ResponseEntity<PaymentResponse>> createPaymentFallback(
+      CreatePaymentRequest request, RequestNotPermitted ex) {
     log.warn("Payment creation rate limit exceeded");
-    throw new RateLimitExceededException("Payment creation rate limit exceeded. Please try again later.");
+    return Mono.error(new RateLimitExceededException("Payment creation rate limit exceeded. Please try again later."));
+  }
+
+  /**
+   * Resolves the authenticated caller's user ID from the reactive security context. Its name is
+   * the JWT subject and becomes the resource owner/requester for every operation in this
+   * controller.
+   *
+   * @return a Mono emitting the current user's ID
+   */
+  private Mono<String> currentUserId() {
+    return ReactiveSecurityContextHolder.getContext()
+        .map(context -> context.getAuthentication().getName());
   }
 }

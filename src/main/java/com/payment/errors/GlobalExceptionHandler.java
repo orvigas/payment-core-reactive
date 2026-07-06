@@ -108,8 +108,13 @@ public class GlobalExceptionHandler {
    * @return ResponseEntity with error details
    */
   private ResponseEntity<Map<String, Object>> buildErrorResponse(HttpStatus status, String message) {
-    // Thread-local MDC survives across requests on pooled Tomcat threads, so it must be
-    // cleared here or a later, unrelated request could inherit this error's status/message.
+    // Thread-local MDC survives across requests on Netty's pooled event-loop threads (same
+    // risk WebFlux inherited from Tomcat's thread-per-request model), so it must be cleared
+    // here or a later, unrelated request could inherit this error's status/message. This
+    // method never yields to another task mid-scope - no Mono/Flux, no I/O - so it's safe
+    // as a plain put/finally-remove; it would need Reactor Context propagation instead if it
+    // ever became asynchronous, since MDC being ThreadLocal wouldn't otherwise survive a hop
+    // to a different worker thread.
     MDC.put("http_status_code", String.valueOf(status.value()));
     MDC.put("error_message", message);
     try {

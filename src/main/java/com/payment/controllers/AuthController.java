@@ -12,11 +12,13 @@ import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
-import org.springframework.security.authentication.AuthenticationManager;
+import org.springframework.security.authentication.ReactiveAuthenticationManager;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
 import org.springframework.security.core.Authentication;
 import org.springframework.security.core.AuthenticationException;
 import org.springframework.web.bind.annotation.*;
+
+import reactor.core.publisher.Mono;
 
 /**
  * Manages user authentication and JWT token lifecycle.
@@ -31,55 +33,47 @@ import org.springframework.web.bind.annotation.*;
 @Tag(name = "Authentication", description = "Authentication and token management endpoints")
 public class AuthController {
 
-  private final AuthenticationManager authenticationManager;
+  private final ReactiveAuthenticationManager authenticationManager;
   private final JwtTokenProvider tokenProvider;
 
   /**
    * Authenticates a user and issues JWT access and refresh tokens.
    *
    * @param request login request containing username and password
-   * @return LoginResponse with access and refresh tokens
-   * @throws InvalidCredentialsException if the username or password is wrong
+   * @return a Mono emitting the LoginResponse with access and refresh tokens
    */
   @PostMapping("/login")
   @Operation(summary = "Login and get JWT token")
-  public ResponseEntity<LoginResponse> login(@Valid @RequestBody LoginRequest request) {
+  public Mono<ResponseEntity<LoginResponse>> login(@Valid @RequestBody LoginRequest request) {
     log.info("Login attempt for username: {}", request.username());
 
-    User user;
-    try {
-      Authentication authentication = authenticationManager.authenticate(
-          new UsernamePasswordAuthenticationToken(request.username(), request.password()));
-      user = (User) authentication.getPrincipal();
-    } catch (AuthenticationException ex) {
-      // Same message for "unknown username" and "wrong password" so the response
-      // can't be used to enumerate valid usernames.
-      throw new InvalidCredentialsException("Invalid username or password");
-    }
-
-    String accessToken = tokenProvider.generateToken(user.getUserId());
-    String refreshToken = tokenProvider.generateRefreshToken(user.getUserId());
-
-    LoginResponse response = new LoginResponse(
-        accessToken,
-        refreshToken,
-        "Bearer",
-        3600,
-        user.getUserId());
-
-    return ResponseEntity.status(HttpStatus.OK).body(response);
+    return authenticationManager
+        .authenticate(new UsernamePasswordAuthenticationToken(request.username(), request.password()))
+        // Same message for "unknown username" and "wrong password" so the response
+        // can't be used to enumerate valid usernames.
+        .onErrorMap(AuthenticationException.class,
+            ex -> new InvalidCredentialsException("Invalid username or password"))
+        .map(Authentication::getPrincipal)
+        .cast(User.class)
+        .map(user -> {
+          String accessToken = tokenProvider.generateToken(user.getUserId());
+          String refreshToken = tokenProvider.generateRefreshToken(user.getUserId());
+          return new LoginResponse(accessToken, refreshToken, "Bearer", 3600, user.getUserId());
+        })
+        .map(response -> ResponseEntity.status(HttpStatus.OK).body(response));
   }
 
   /**
    * Refreshes an access token using a valid refresh token.
    *
-   * @param authHeader the Authorization header containing "Bearer &lt;refresh-token&gt;"
+   * @param authHeader the Authorization header containing "Bearer &lt;refresh-token&gt;", or
+   *                   null if the caller omitted it entirely
    * @return LoginResponse with a new access token, or 401 Unauthorized if refresh token is invalid
    */
   @PostMapping("/refresh")
   @Operation(summary = "Refresh access token")
   public ResponseEntity<LoginResponse> refreshToken(
-      @RequestHeader("Authorization") String authHeader) {
+      @RequestHeader(value = "Authorization", required = false) String authHeader) {
 
     if (authHeader == null || !authHeader.startsWith("Bearer ")) {
       return ResponseEntity.status(HttpStatus.UNAUTHORIZED).build();

@@ -2,20 +2,22 @@ package com.payment.security;
 
 import com.payment.repositories.UserRepository;
 import lombok.RequiredArgsConstructor;
+import org.springframework.security.core.userdetails.ReactiveUserDetailsService;
 import org.springframework.security.core.userdetails.UserDetails;
-import org.springframework.security.core.userdetails.UserDetailsService;
 import org.springframework.security.core.userdetails.UsernameNotFoundException;
 import org.springframework.stereotype.Service;
 
+import reactor.core.publisher.Mono;
+
 /**
- * Loads {@link com.payment.models.User} principals for Spring Security's authentication
- * providers, backed by {@link UserRepository}.
+ * Loads {@link com.payment.models.User} principals for Spring Security's reactive authentication
+ * manager, backed by {@link UserRepository}.
  *
  * @author orvigas@gmail.com
  */
 @Service
 @RequiredArgsConstructor
-public class CustomUserDetailsService implements UserDetailsService {
+public class CustomUserDetailsService implements ReactiveUserDetailsService {
 
   private final UserRepository userRepository;
 
@@ -23,12 +25,13 @@ public class CustomUserDetailsService implements UserDetailsService {
    * Loads a user by username for authentication.
    *
    * @param username the login username
-   * @return the matching user details
-   * @throws UsernameNotFoundException if no user has that username
+   * @return a Mono emitting the matching user details, or erroring with
+   *         {@link UsernameNotFoundException} if none exists
    */
   @Override
-  public UserDetails loadUserByUsername(String username) throws UsernameNotFoundException {
+  public Mono<UserDetails> findByUsername(String username) {
     return userRepository.findByUsername(username)
-        .orElseThrow(() -> new UsernameNotFoundException("User not found: " + username));
+        .cast(UserDetails.class)
+        .switchIfEmpty(Mono.error(new UsernameNotFoundException("User not found: " + username)));
   }
 }

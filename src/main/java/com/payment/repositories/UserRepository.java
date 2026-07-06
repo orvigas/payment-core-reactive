@@ -1,21 +1,23 @@
 package com.payment.repositories;
 
+import org.springframework.data.repository.reactive.ReactiveCrudRepository;
+
 import com.payment.models.User;
-import java.util.Optional;
-import org.springframework.data.jpa.repository.JpaRepository;
+
+import reactor.core.publisher.Mono;
 
 /**
- * Spring Data JPA repository for {@link User} entities.
+ * Spring Data R2DBC repository for {@link User} entities.
  *
  * @author orvigas@gmail.com
  */
-public interface UserRepository extends JpaRepository<User, Long> {
+public interface UserRepository extends ReactiveCrudRepository<User, Long> {
 
   /**
    * Finds a user by login username.
    *
    * @param username the login username
-   * @return the matching user, if any
+   * @return a Mono emitting the matching user, if any
    */
-  Optional<User> findByUsername(String username);
+  Mono<User> findByUsername(String username);
 }

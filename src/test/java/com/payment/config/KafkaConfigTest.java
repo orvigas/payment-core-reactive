@@ -7,8 +7,8 @@ import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.kafka.core.ConsumerFactory;
 import org.springframework.kafka.core.ProducerFactory;
-import org.springframework.test.context.ActiveProfiles;
 
+import com.payment.AbstractIntegrationTest;
 import com.payment.events.PaymentInitiatedEvent;
 
 /**
@@ -17,8 +17,7 @@ import com.payment.events.PaymentInitiatedEvent;
  * @author orvigas@gmail.com
  */
 @SpringBootTest
-@ActiveProfiles("test")
-class KafkaConfigTest {
+class KafkaConfigTest extends AbstractIntegrationTest {
 
   @Autowired
   private ProducerFactory<String, Object> producerFactory;

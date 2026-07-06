@@ -12,11 +12,13 @@ import org.mockito.ArgumentCaptor;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.transaction.reactive.TransactionalOperator;
 
 import java.math.BigDecimal;
 import java.time.LocalDateTime;
 import java.util.List;
-import java.util.Optional;
+
+import reactor.core.publisher.Mono;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
@@ -24,6 +26,10 @@ import static org.mockito.Mockito.*;
 
 /**
  * Unit tests for {@link ChargingConsumer}.
+ *
+ * <p>{@link TransactionalOperator} is stubbed as a pass-through - it just returns the Mono it's
+ * given unchanged - since these tests care about the repository/producer interactions, not
+ * transaction demarcation itself.
  *
  * @author orvigas@gmail.com
  */
@@ -36,6 +42,9 @@ public class ChargingConsumerTest {
 
   @Mock
   private PaymentProducer paymentProducer;
+
+  @Mock
+  private TransactionalOperator transactionalOperator;
 
   @InjectMocks
   private ChargingConsumer chargingConsumer;
@@ -57,13 +66,16 @@ public class ChargingConsumerTest {
     payment = new Payment();
     payment.setPaymentId(event.getPaymentId());
     payment.setStatus(PaymentStatus.PENDING);
+
+    lenient().when(transactionalOperator.transactional(any(Mono.class)))
+        .thenAnswer(invocation -> invocation.getArgument(0));
   }
 
   @Test
   void testConsumePaymentInitiated_Success() {
     // Arrange
-    when(paymentRepository.findByPaymentId("pay_123")).thenReturn(Optional.of(payment));
-    when(paymentRepository.save(any())).thenReturn(payment);
+    when(paymentRepository.findByPaymentId("pay_123")).thenReturn(Mono.just(payment));
+    when(paymentRepository.save(any())).thenReturn(Mono.just(payment));
 
     // Act
     chargingConsumer.consumePaymentInitiated(event, null);
@@ -79,7 +91,7 @@ public class ChargingConsumerTest {
   @Test
   void testConsumePaymentInitiated_PaymentNotFound() {
     // Arrange
-    when(paymentRepository.findByPaymentId("pay_123")).thenReturn(Optional.empty());
+    when(paymentRepository.findByPaymentId("pay_123")).thenReturn(Mono.empty());
 
     // Act & Assert
     assertThrows(RuntimeException.class, () -> {
@@ -94,8 +106,8 @@ public class ChargingConsumerTest {
   @Test
   void testConsumePaymentInitiated_WithCorrelationId() {
     // Arrange
-    when(paymentRepository.findByPaymentId("pay_123")).thenReturn(Optional.of(payment));
-    when(paymentRepository.save(any())).thenReturn(payment);
+    when(paymentRepository.findByPaymentId("pay_123")).thenReturn(Mono.just(payment));
+    when(paymentRepository.save(any())).thenReturn(Mono.just(payment));
 
     String correlationId = "corr_id_123";
 
@@ -112,8 +124,8 @@ public class ChargingConsumerTest {
   @Test
   void testConsumePaymentInitiated_UpdatesPaymentStatus() {
     // Arrange
-    when(paymentRepository.findByPaymentId("pay_123")).thenReturn(Optional.of(payment));
-    when(paymentRepository.save(any())).thenReturn(payment);
+    when(paymentRepository.findByPaymentId("pay_123")).thenReturn(Mono.just(payment));
+    when(paymentRepository.save(any())).thenReturn(Mono.just(payment));
 
     // Act
     chargingConsumer.consumePaymentInitiated(event, null);

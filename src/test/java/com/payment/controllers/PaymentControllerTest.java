@@ -14,13 +14,16 @@ import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.http.HttpStatus;
-import org.springframework.http.ResponseEntity;
 import org.springframework.security.authentication.UsernamePasswordAuthenticationToken;
 import org.springframework.security.core.Authentication;
+import org.springframework.security.core.context.ReactiveSecurityContextHolder;
 import java.math.BigDecimal;
 import java.time.LocalDateTime;
 
-import static org.junit.jupiter.api.Assertions.*;
+import reactor.core.publisher.Mono;
+import reactor.test.StepVerifier;
+import reactor.util.context.Context;
+
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.verify;
@@ -28,6 +31,11 @@ import static org.mockito.Mockito.when;
 
 /**
  * Unit tests for {@link PaymentController}.
+ *
+ * <p>The controller resolves the caller's user ID from {@link ReactiveSecurityContextHolder}
+ * rather than a method parameter, so every returned {@code Mono} here is subscribed to with
+ * {@link #withAuthentication} supplying that context - the same way Spring Security's own
+ * filter chain would populate it for a real request.
  *
  * @author orvigas@gmail.com
  */
@@ -42,7 +50,6 @@ class PaymentControllerTest {
 
   private CreatePaymentRequest createPaymentRequest;
   private PaymentResponse paymentResponse;
-  private Authentication authentication;
 
   @BeforeEach
   void setUp() {
@@ -65,31 +72,37 @@ class PaymentControllerTest {
         LocalDateTime.now(),
         null
     );
+  }
 
-    authentication = new UsernamePasswordAuthenticationToken("user123", null);
+  private static Context withAuthentication(String userId) {
+    Authentication authentication = new UsernamePasswordAuthenticationToken(userId, null);
+    return ReactiveSecurityContextHolder.withAuthentication(authentication);
   }
 
   @Test
   void testCreatePaymentSuccess() {
     when(paymentService.createPayment(any(CreatePaymentRequest.class), anyString()))
-        .thenReturn(paymentResponse);
+        .thenReturn(Mono.just(paymentResponse));
 
-    ResponseEntity<PaymentResponse> response = paymentController.createPayment(createPaymentRequest, authentication);
-    PaymentResponse body = response.getBody();
+    StepVerifier.create(paymentController.createPayment(createPaymentRequest).contextWrite(withAuthentication("user123")))
+        .assertNext(response -> {
+          org.junit.jupiter.api.Assertions.assertEquals(HttpStatus.CREATED, response.getStatusCode());
+          org.junit.jupiter.api.Assertions.assertEquals("pay_123", response.getBody().paymentId());
+          org.junit.jupiter.api.Assertions.assertEquals(PaymentStatus.PENDING, response.getBody().status());
+        })
+        .verifyComplete();
 
-    assertEquals(HttpStatus.CREATED, response.getStatusCode());
-    assertNotNull(body);
-    assertEquals("pay_123", body.paymentId());
-    assertEquals(PaymentStatus.PENDING, body.status());
     verify(paymentService).createPayment(any(CreatePaymentRequest.class), anyString());
   }
 
   @Test
   void testCreatePaymentPassesAuthenticatedOwner() {
     when(paymentService.createPayment(any(CreatePaymentRequest.class), anyString()))
-        .thenReturn(paymentResponse);
+        .thenReturn(Mono.just(paymentResponse));
 
-    paymentController.createPayment(createPaymentRequest, authentication);
+    paymentController.createPayment(createPaymentRequest)
+        .contextWrite(withAuthentication("user123"))
+        .block();
 
     verify(paymentService).createPayment(createPaymentRequest, "user123");
   }
@@ -97,45 +110,46 @@ class PaymentControllerTest {
   @Test
   void testCreatePaymentWithValidation() {
     when(paymentService.createPayment(any(CreatePaymentRequest.class), anyString()))
-        .thenThrow(new InvalidPaymentException("Invalid amount"));
+        .thenReturn(Mono.error(new InvalidPaymentException("Invalid amount")));
 
-    assertThrows(InvalidPaymentException.class, () -> {
-      paymentController.createPayment(createPaymentRequest, authentication);
-    });
+    StepVerifier.create(paymentController.createPayment(createPaymentRequest).contextWrite(withAuthentication("user123")))
+        .expectError(InvalidPaymentException.class)
+        .verify();
   }
 
   @Test
   void testGetPaymentSuccess() {
     when(paymentService.getPayment(anyString(), anyString()))
-        .thenReturn(paymentResponse);
+        .thenReturn(Mono.just(paymentResponse));
 
-    ResponseEntity<PaymentResponse> response = paymentController.getPayment("pay_123", authentication);
-    PaymentResponse body = response.getBody();
+    StepVerifier.create(paymentController.getPayment("pay_123").contextWrite(withAuthentication("user123")))
+        .assertNext(response -> {
+          org.junit.jupiter.api.Assertions.assertEquals(HttpStatus.OK, response.getStatusCode());
+          org.junit.jupiter.api.Assertions.assertEquals("pay_123", response.getBody().paymentId());
+        })
+        .verifyComplete();
 
-    assertEquals(HttpStatus.OK, response.getStatusCode());
-    assertNotNull(body);
-    assertEquals("pay_123", body.paymentId());
     verify(paymentService).getPayment("pay_123", "user123");
   }
 
   @Test
   void testGetPaymentNotFound() {
     when(paymentService.getPayment(anyString(), anyString()))
-        .thenThrow(new PaymentNotFoundException("Payment not found: pay_999"));
+        .thenReturn(Mono.error(new PaymentNotFoundException("Payment not found: pay_999")));
 
-    assertThrows(PaymentNotFoundException.class, () -> {
-      paymentController.getPayment("pay_999", authentication);
-    });
+    StepVerifier.create(paymentController.getPayment("pay_999").contextWrite(withAuthentication("user123")))
+        .expectError(PaymentNotFoundException.class)
+        .verify();
   }
 
   @Test
   void testGetPaymentDeniedForDifferentUser() {
     when(paymentService.getPayment(anyString(), anyString()))
-        .thenThrow(new PaymentAccessDeniedException("Payment does not belong to the authenticated user"));
+        .thenReturn(Mono.error(new PaymentAccessDeniedException("Payment does not belong to the authenticated user")));
 
-    assertThrows(PaymentAccessDeniedException.class, () -> {
-      paymentController.getPayment("pay_123", authentication);
-    });
+    StepVerifier.create(paymentController.getPayment("pay_123").contextWrite(withAuthentication("user123")))
+        .expectError(PaymentAccessDeniedException.class)
+        .verify();
   }
 
   @Test
@@ -154,45 +168,46 @@ class PaymentControllerTest {
     );
 
     when(paymentService.confirmPayment(anyString(), anyString()))
-        .thenReturn(confirmedResponse);
+        .thenReturn(Mono.just(confirmedResponse));
 
-    ResponseEntity<PaymentResponse> response = paymentController.confirmPayment("pay_123", authentication);
-    PaymentResponse body = response.getBody();
+    StepVerifier.create(paymentController.confirmPayment("pay_123").contextWrite(withAuthentication("user123")))
+        .assertNext(response -> {
+          org.junit.jupiter.api.Assertions.assertEquals(HttpStatus.OK, response.getStatusCode());
+          org.junit.jupiter.api.Assertions.assertEquals(PaymentStatus.COMPLETED, response.getBody().status());
+        })
+        .verifyComplete();
 
-    assertEquals(HttpStatus.OK, response.getStatusCode());
-    assertNotNull(body);
-    assertEquals(PaymentStatus.COMPLETED, body.status());
     verify(paymentService).confirmPayment("pay_123", "user123");
   }
 
   @Test
   void testConfirmPaymentInvalidStatus() {
     when(paymentService.confirmPayment(anyString(), anyString()))
-        .thenThrow(new InvalidPaymentException("Only PENDING payments can be confirmed"));
+        .thenReturn(Mono.error(new InvalidPaymentException("Only PENDING payments can be confirmed")));
 
-    assertThrows(InvalidPaymentException.class, () -> {
-      paymentController.confirmPayment("pay_123", authentication);
-    });
+    StepVerifier.create(paymentController.confirmPayment("pay_123").contextWrite(withAuthentication("user123")))
+        .expectError(InvalidPaymentException.class)
+        .verify();
   }
 
   @Test
   void testConfirmPaymentNotFound() {
     when(paymentService.confirmPayment(anyString(), anyString()))
-        .thenThrow(new PaymentNotFoundException("Payment not found: pay_999"));
+        .thenReturn(Mono.error(new PaymentNotFoundException("Payment not found: pay_999")));
 
-    assertThrows(PaymentNotFoundException.class, () -> {
-      paymentController.confirmPayment("pay_999", authentication);
-    });
+    StepVerifier.create(paymentController.confirmPayment("pay_999").contextWrite(withAuthentication("user123")))
+        .expectError(PaymentNotFoundException.class)
+        .verify();
   }
 
   @Test
   void testConfirmPaymentDeniedForDifferentUser() {
     when(paymentService.confirmPayment(anyString(), anyString()))
-        .thenThrow(new PaymentAccessDeniedException("Payment does not belong to the authenticated user"));
+        .thenReturn(Mono.error(new PaymentAccessDeniedException("Payment does not belong to the authenticated user")));
 
-    assertThrows(PaymentAccessDeniedException.class, () -> {
-      paymentController.confirmPayment("pay_123", authentication);
-    });
+    StepVerifier.create(paymentController.confirmPayment("pay_123").contextWrite(withAuthentication("user123")))
+        .expectError(PaymentAccessDeniedException.class)
+        .verify();
   }
 
   @Test
@@ -211,129 +226,50 @@ class PaymentControllerTest {
     );
 
     when(paymentService.refundPayment(anyString(), anyString()))
-        .thenReturn(refundedResponse);
+        .thenReturn(Mono.just(refundedResponse));
 
-    ResponseEntity<PaymentResponse> response = paymentController.refundPayment("pay_123", authentication);
-    PaymentResponse body = response.getBody();
+    StepVerifier.create(paymentController.refundPayment("pay_123").contextWrite(withAuthentication("user123")))
+        .assertNext(response -> {
+          org.junit.jupiter.api.Assertions.assertEquals(HttpStatus.OK, response.getStatusCode());
+          org.junit.jupiter.api.Assertions.assertEquals(PaymentStatus.REFUNDED, response.getBody().status());
+        })
+        .verifyComplete();
 
-    assertEquals(HttpStatus.OK, response.getStatusCode());
-    assertNotNull(body);
-    assertEquals(PaymentStatus.REFUNDED, body.status());
     verify(paymentService).refundPayment("pay_123", "user123");
   }
 
   @Test
   void testRefundPaymentInvalidStatus() {
     when(paymentService.refundPayment(anyString(), anyString()))
-        .thenThrow(new InvalidPaymentException("Only COMPLETED payments can be refunded"));
+        .thenReturn(Mono.error(new InvalidPaymentException("Only COMPLETED payments can be refunded")));
 
-    assertThrows(InvalidPaymentException.class, () -> {
-      paymentController.refundPayment("pay_123", authentication);
-    });
+    StepVerifier.create(paymentController.refundPayment("pay_123").contextWrite(withAuthentication("user123")))
+        .expectError(InvalidPaymentException.class)
+        .verify();
   }
 
   @Test
   void testRefundPaymentNotFound() {
     when(paymentService.refundPayment(anyString(), anyString()))
-        .thenThrow(new PaymentNotFoundException("Payment not found: pay_999"));
+        .thenReturn(Mono.error(new PaymentNotFoundException("Payment not found: pay_999")));
 
-    assertThrows(PaymentNotFoundException.class, () -> {
-      paymentController.refundPayment("pay_999", authentication);
-    });
+    StepVerifier.create(paymentController.refundPayment("pay_999").contextWrite(withAuthentication("user123")))
+        .expectError(PaymentNotFoundException.class)
+        .verify();
   }
 
   @Test
   void testRefundPaymentDeniedForDifferentUser() {
     when(paymentService.refundPayment(anyString(), anyString()))
-        .thenThrow(new PaymentAccessDeniedException("Payment does not belong to the authenticated user"));
+        .thenReturn(Mono.error(new PaymentAccessDeniedException("Payment does not belong to the authenticated user")));
 
-    assertThrows(PaymentAccessDeniedException.class, () -> {
-      paymentController.refundPayment("pay_123", authentication);
-    });
-  }
-
-  @Test
-  void testCreatePaymentReturnsPaymentId() {
-    when(paymentService.createPayment(any(CreatePaymentRequest.class), anyString()))
-        .thenReturn(paymentResponse);
-
-    ResponseEntity<PaymentResponse> response = paymentController.createPayment(createPaymentRequest, authentication);
-
-    assertNotNull(response.getBody());
-    assertEquals("pay_123", response.getBody().paymentId());
-  }
-
-  @Test
-  void testCreatePaymentReturnsPendingStatus() {
-    when(paymentService.createPayment(any(CreatePaymentRequest.class), anyString()))
-        .thenReturn(paymentResponse);
-
-    ResponseEntity<PaymentResponse> response = paymentController.createPayment(createPaymentRequest, authentication);
-
-    assertNotNull(response.getBody());
-    assertEquals(PaymentStatus.PENDING, response.getBody().status());
-  }
-
-  @Test
-  void testGetPaymentReturnsCorrectStatus() {
-    when(paymentService.getPayment(anyString(), anyString()))
-        .thenReturn(paymentResponse);
-
-    ResponseEntity<PaymentResponse> response = paymentController.getPayment("pay_123", authentication);
-
-    assertEquals(HttpStatus.OK, response.getStatusCode());
-  }
-
-  @Test
-  void testConfirmPaymentReturnsCompletedStatus() {
-    PaymentResponse confirmedResponse = new PaymentResponse(
-        "pay_123",
-        "user123",
-        new BigDecimal("1000.00"),
-        "USD",
-        "merchant-name",
-        PaymentStatus.COMPLETED,
-        "Test payment",
-        LocalDateTime.now(),
-        LocalDateTime.now(),
-        LocalDateTime.now()
-    );
-
-    when(paymentService.confirmPayment(anyString(), anyString()))
-        .thenReturn(confirmedResponse);
-
-    ResponseEntity<PaymentResponse> response = paymentController.confirmPayment("pay_123", authentication);
-
-    assertEquals(PaymentStatus.COMPLETED, response.getBody().status());
-  }
-
-  @Test
-  void testRefundPaymentReturnsRefundedStatus() {
-    PaymentResponse refundedResponse = new PaymentResponse(
-        "pay_123",
-        "user123",
-        new BigDecimal("1000.00"),
-        "USD",
-        "merchant-name",
-        PaymentStatus.REFUNDED,
-        "Test payment",
-        LocalDateTime.now(),
-        LocalDateTime.now(),
-        LocalDateTime.now()
-    );
-
-    when(paymentService.refundPayment(anyString(), anyString()))
-        .thenReturn(refundedResponse);
-
-    ResponseEntity<PaymentResponse> response = paymentController.refundPayment("pay_123", authentication);
-
-    assertEquals(PaymentStatus.REFUNDED, response.getBody().status());
+    StepVerifier.create(paymentController.refundPayment("pay_123").contextWrite(withAuthentication("user123")))
+        .expectError(PaymentAccessDeniedException.class)
+        .verify();
   }
 
   @Test
   void testCreatePaymentWithDifferentAuthenticatedUser() {
-    Authentication differentUserAuth = new UsernamePasswordAuthenticationToken("different_user", null);
-
     PaymentResponse response = new PaymentResponse(
         "pay_456",
         "different_user",
@@ -348,69 +284,16 @@ class PaymentControllerTest {
     );
 
     when(paymentService.createPayment(any(CreatePaymentRequest.class), anyString()))
-        .thenReturn(response);
+        .thenReturn(Mono.just(response));
 
-    ResponseEntity<PaymentResponse> result = paymentController.createPayment(createPaymentRequest, differentUserAuth);
+    StepVerifier.create(paymentController.createPayment(createPaymentRequest).contextWrite(withAuthentication("different_user")))
+        .assertNext(result -> {
+          org.junit.jupiter.api.Assertions.assertEquals("different_user", result.getBody().userId());
+          org.junit.jupiter.api.Assertions.assertEquals("pay_456", result.getBody().paymentId());
+        })
+        .verifyComplete();
 
-    assertEquals("different_user", result.getBody().userId());
-    assertEquals("pay_456", result.getBody().paymentId());
     verify(paymentService).createPayment(createPaymentRequest, "different_user");
-  }
-
-  @Test
-  void testGetPaymentVerifiesServiceCall() {
-    when(paymentService.getPayment("pay_123", "user123"))
-        .thenReturn(paymentResponse);
-
-    paymentController.getPayment("pay_123", authentication);
-
-    verify(paymentService).getPayment("pay_123", "user123");
-  }
-
-  @Test
-  void testConfirmPaymentVerifiesServiceCall() {
-    PaymentResponse confirmedResponse = new PaymentResponse(
-        "pay_123",
-        "user123",
-        new BigDecimal("1000.00"),
-        "USD",
-        "merchant-name",
-        PaymentStatus.COMPLETED,
-        "Test payment",
-        LocalDateTime.now(),
-        LocalDateTime.now(),
-        LocalDateTime.now()
-    );
-
-    when(paymentService.confirmPayment("pay_123", "user123"))
-        .thenReturn(confirmedResponse);
-
-    paymentController.confirmPayment("pay_123", authentication);
-
-    verify(paymentService).confirmPayment("pay_123", "user123");
-  }
-
-  @Test
-  void testRefundPaymentVerifiesServiceCall() {
-    PaymentResponse refundedResponse = new PaymentResponse(
-        "pay_123",
-        "user123",
-        new BigDecimal("1000.00"),
-        "USD",
-        "merchant-name",
-        PaymentStatus.REFUNDED,
-        "Test payment",
-        LocalDateTime.now(),
-        LocalDateTime.now(),
-        LocalDateTime.now()
-    );
-
-    when(paymentService.refundPayment("pay_123", "user123"))
-        .thenReturn(refundedResponse);
-
-    paymentController.refundPayment("pay_123", authentication);
-
-    verify(paymentService).refundPayment("pay_123", "user123");
   }
 
   @Test
@@ -436,10 +319,10 @@ class PaymentControllerTest {
     );
 
     when(paymentService.createPayment(any(CreatePaymentRequest.class), anyString()))
-        .thenReturn(response);
+        .thenReturn(Mono.just(response));
 
-    ResponseEntity<PaymentResponse> result = paymentController.createPayment(request, authentication);
-
-    assertEquals(new BigDecimal("999999.99"), result.getBody().amount());
+    StepVerifier.create(paymentController.createPayment(request).contextWrite(withAuthentication("user123")))
+        .assertNext(result -> org.junit.jupiter.api.Assertions.assertEquals(new BigDecimal("999999.99"), result.getBody().amount()))
+        .verifyComplete();
   }
 }

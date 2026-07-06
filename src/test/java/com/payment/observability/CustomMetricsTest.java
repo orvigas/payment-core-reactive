@@ -4,30 +4,32 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
-import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.boot.test.context.SpringBootTest;
-import org.springframework.test.context.ActiveProfiles;
+import org.springframework.test.util.ReflectionTestUtils;
 
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.core.instrument.Timer;
+import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 
 /**
  * Tests for CustomMetrics.
  *
+ * <p>{@link CustomMetrics} only depends on a {@link MeterRegistry}, so this builds one directly
+ * instead of booting a full (Postgres-backed) application context - {@code initializeMetrics()}
+ * is invoked by hand since there's no Spring container here to trigger {@code @PostConstruct}.
+ *
  * @author orvigas@gmail.com
  */
-@SpringBootTest
-@ActiveProfiles("test")
 class CustomMetricsTest {
 
-  @Autowired
   private CustomMetrics customMetrics;
 
-  @Autowired
   private MeterRegistry meterRegistry;
 
   @BeforeEach
   void setUp() {
+    meterRegistry = new SimpleMeterRegistry();
+    customMetrics = new CustomMetrics(meterRegistry);
+    ReflectionTestUtils.invokeMethod(customMetrics, "initializeAfterConstruction");
   }
 
   @Test

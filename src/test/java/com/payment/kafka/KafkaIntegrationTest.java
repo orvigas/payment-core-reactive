@@ -13,7 +13,8 @@ import org.springframework.kafka.core.ConsumerFactory;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.kafka.test.context.EmbeddedKafka;
 import org.springframework.kafka.test.utils.KafkaTestUtils;
-import org.springframework.test.context.ActiveProfiles;
+
+import com.payment.AbstractIntegrationTest;
 
 import java.math.BigDecimal;
 import java.time.Duration;
@@ -32,9 +33,8 @@ import static org.junit.jupiter.api.Assertions.*;
  */
 @SpringBootTest
 @EmbeddedKafka(partitions = 1, topics = KafkaTopics.PAYMENT_INITIATED)
-@ActiveProfiles("test")
 @Slf4j
-public class KafkaIntegrationTest {
+public class KafkaIntegrationTest extends AbstractIntegrationTest {
 
   @Autowired
   private KafkaTemplate<String, Object> kafkaTemplate;

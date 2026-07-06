@@ -1,22 +1,24 @@
 package com.payment.kafka;
 
+import com.payment.AbstractIntegrationTest;
 import com.payment.PaymentCoreApplication;
 import com.payment.contracts.CreatePaymentRequest;
-import com.payment.models.Payment;
 import com.payment.models.PaymentStatus;
+import com.payment.models.Role;
+import com.payment.models.User;
 import com.payment.repositories.PaymentRepository;
+import com.payment.repositories.UserRepository;
 import com.payment.services.PaymentService;
 import lombok.extern.slf4j.Slf4j;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.kafka.test.context.EmbeddedKafka;
-import org.springframework.test.context.ActiveProfiles;
 
 import java.math.BigDecimal;
-import java.util.Optional;
+import java.util.Set;
 
-import static org.junit.jupiter.api.Assertions.*;
+import reactor.test.StepVerifier;
 
 /**
  * End-to-end tests for Kafka integration with full Spring Boot context.
@@ -26,9 +28,8 @@ import static org.junit.jupiter.api.Assertions.*;
     "listeners=PLAINTEXT://localhost:0",
     "port=0"
 })
-@ActiveProfiles("test")
 @Slf4j
-public class KafkaEndToEndTest {
+public class KafkaEndToEndTest extends AbstractIntegrationTest {
 
   @Autowired
   private PaymentService paymentService;
@@ -37,10 +38,30 @@ public class KafkaEndToEndTest {
   private PaymentRepository paymentRepository;
 
   @Autowired
+  private UserRepository userRepository;
+
+  @Autowired
   private AnalyticsConsumer analyticsConsumer;
+
+  /**
+   * Seeds a real user with the given {@code userId} so payments created for it satisfy
+   * {@code fk_payments_user_id} - enforced for real here since this test runs against Postgres
+   * rather than the H2 profile the JPA-era suite used.
+   */
+  private void seedUser(String userId) {
+    User user = new User();
+    user.setUserId(userId);
+    user.setUsername(userId);
+    user.setEmail(userId + "@example.com");
+    user.setPasswordHash("hash");
+    user.setRoles(Set.of(Role.USER));
+    userRepository.save(user).block();
+  }
 
   @Test
   void testEndToEndPaymentCreation() {
+    seedUser("user_e2e_123");
+
     CreatePaymentRequest request = new CreatePaymentRequest(
         new BigDecimal("5000.00"),
         "MXN",
@@ -49,26 +70,26 @@ public class KafkaEndToEndTest {
     );
 
     // Create payment
-    var response = paymentService.createPayment(request, "user_e2e_123");
+    var response = paymentService.createPayment(request, "user_e2e_123").block();
 
-    assertNotNull(response);
-    assertEquals(PaymentStatus.PENDING, response.status());
-    assertEquals("user_e2e_123", response.userId());
-    assertEquals(new BigDecimal("5000.00"), response.amount());
+    org.junit.jupiter.api.Assertions.assertNotNull(response);
+    org.junit.jupiter.api.Assertions.assertEquals(PaymentStatus.PENDING, response.status());
+    org.junit.jupiter.api.Assertions.assertEquals("user_e2e_123", response.userId());
+    org.junit.jupiter.api.Assertions.assertEquals(new BigDecimal("5000.00"), response.amount());
 
     // Verify payment was saved
-    Optional<Payment> savedPayment = paymentRepository.findByPaymentId(response.paymentId());
-    assertTrue(savedPayment.isPresent());
-    assertEquals(PaymentStatus.PENDING, savedPayment.get().getStatus());
+    StepVerifier.create(paymentRepository.findByPaymentId(response.paymentId()))
+        .assertNext(saved -> org.junit.jupiter.api.Assertions.assertEquals(PaymentStatus.PENDING, saved.getStatus()))
+        .verifyComplete();
 
     log.info("Test passed: End-to-end payment creation with Kafka event");
   }
 
   @Test
   void testAnalyticsConsumerInitialization() {
-    assertNotNull(analyticsConsumer);
-    assertEquals(0, analyticsConsumer.getSuccessfulCharges());
-    assertEquals(0, analyticsConsumer.getFailedCharges());
+    org.junit.jupiter.api.Assertions.assertNotNull(analyticsConsumer);
+    org.junit.jupiter.api.Assertions.assertEquals(0, analyticsConsumer.getSuccessfulCharges());
+    org.junit.jupiter.api.Assertions.assertEquals(0, analyticsConsumer.getFailedCharges());
 
     log.info("Test passed: AnalyticsConsumer is properly initialized");
   }
@@ -76,6 +97,8 @@ public class KafkaEndToEndTest {
   @Test
   void testMultiplePaymentCreations() {
     for (int i = 0; i < 3; i++) {
+      seedUser("user_multi_" + i);
+
       CreatePaymentRequest request = new CreatePaymentRequest(
           new BigDecimal("1000.00"),
           "USD",
@@ -83,9 +106,9 @@ public class KafkaEndToEndTest {
           "Batch test " + i
       );
 
-      var response = paymentService.createPayment(request, "user_multi_" + i);
-      assertNotNull(response);
-      assertEquals(PaymentStatus.PENDING, response.status());
+      var response = paymentService.createPayment(request, "user_multi_" + i).block();
+      org.junit.jupiter.api.Assertions.assertNotNull(response);
+      org.junit.jupiter.api.Assertions.assertEquals(PaymentStatus.PENDING, response.status());
     }
 
     log.info("Test passed: Multiple payments created successfully");
@@ -93,6 +116,8 @@ public class KafkaEndToEndTest {
 
   @Test
   void testPaymentConfirmation() {
+    seedUser("user_confirm");
+
     CreatePaymentRequest createRequest = new CreatePaymentRequest(
         new BigDecimal("2500.00"),
         "USD",
@@ -100,19 +125,21 @@ public class KafkaEndToEndTest {
         "Confirmation test"
     );
 
-    var created = paymentService.createPayment(createRequest, "user_confirm");
-    assertNotNull(created);
+    var created = paymentService.createPayment(createRequest, "user_confirm").block();
+    org.junit.jupiter.api.Assertions.assertNotNull(created);
 
     // Confirm payment
-    var confirmed = paymentService.confirmPayment(created.paymentId(), "user_confirm");
-    assertNotNull(confirmed);
-    assertEquals(created.paymentId(), confirmed.paymentId());
+    var confirmed = paymentService.confirmPayment(created.paymentId(), "user_confirm").block();
+    org.junit.jupiter.api.Assertions.assertNotNull(confirmed);
+    org.junit.jupiter.api.Assertions.assertEquals(created.paymentId(), confirmed.paymentId());
 
     log.info("Test passed: Payment confirmation with Kafka events");
   }
 
   @Test
   void testPaymentRefund() {
+    seedUser("user_refund");
+
     CreatePaymentRequest createRequest = new CreatePaymentRequest(
         new BigDecimal("3000.00"),
         "MXN",
@@ -120,15 +147,16 @@ public class KafkaEndToEndTest {
         "Refund test"
     );
 
-    var created = paymentService.createPayment(createRequest, "user_refund");
+    var created = paymentService.createPayment(createRequest, "user_refund").block();
+    org.junit.jupiter.api.Assertions.assertNotNull(created);
 
     // Confirm first
-    paymentService.confirmPayment(created.paymentId(), "user_refund");
+    paymentService.confirmPayment(created.paymentId(), "user_refund").block();
 
     // Refund
-    var refunded = paymentService.refundPayment(created.paymentId(), "user_refund");
-    assertNotNull(refunded);
-    assertEquals(PaymentStatus.REFUNDED, refunded.status());
+    var refunded = paymentService.refundPayment(created.paymentId(), "user_refund").block();
+    org.junit.jupiter.api.Assertions.assertNotNull(refunded);
+    org.junit.jupiter.api.Assertions.assertEquals(PaymentStatus.REFUNDED, refunded.status());
 
     log.info("Test passed: Payment refund with Kafka events");
   }

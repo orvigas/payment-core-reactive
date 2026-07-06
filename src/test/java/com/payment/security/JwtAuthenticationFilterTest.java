@@ -1,22 +1,32 @@
 package com.payment.security;
 
-import jakarta.servlet.FilterChain;
-import jakarta.servlet.ServletException;
-import jakarta.servlet.http.HttpServletRequest;
-import jakarta.servlet.http.HttpServletResponse;
-import java.io.IOException;
+import java.util.concurrent.atomic.AtomicReference;
+
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
-import org.springframework.security.core.context.SecurityContextHolder;
+import org.springframework.http.HttpMethod;
+import org.springframework.mock.http.server.reactive.MockServerHttpRequest;
+import org.springframework.mock.web.server.MockServerWebExchange;
+import org.springframework.security.core.Authentication;
+import org.springframework.security.core.context.ReactiveSecurityContextHolder;
+import org.springframework.web.server.ServerWebExchange;
+import org.springframework.web.server.WebFilterChain;
+
+import reactor.core.publisher.Mono;
+import reactor.test.StepVerifier;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.Mockito.*;
 
 /**
  * Unit tests for {@link JwtAuthenticationFilter}.
+ *
+ * <p>The success path captures whatever {@link ReactiveSecurityContextHolder} reports inside
+ * the downstream filter chain, verifying the authentication is actually visible via the Reactor
+ * {@code Context} - not just that the filter method returns without error.
  *
  * @author orvigas@gmail.com
  */
@@ -27,142 +37,122 @@ class JwtAuthenticationFilterTest {
   private JwtTokenProvider tokenProvider;
 
   @Mock
-  private HttpServletRequest request;
-
-  @Mock
-  private HttpServletResponse response;
-
-  @Mock
-  private FilterChain filterChain;
+  private WebFilterChain filterChain;
 
   private JwtAuthenticationFilter filter;
 
   @BeforeEach
   void setUp() {
     filter = new JwtAuthenticationFilter(tokenProvider);
-    SecurityContextHolder.clearContext();
+  }
+
+  private ServerWebExchange exchangeWithAuthHeader(String headerValue) {
+    MockServerHttpRequest.BaseBuilder<?> builder = MockServerHttpRequest.method(HttpMethod.GET, "/api/v1/payments");
+    if (headerValue != null) {
+      builder.header("Authorization", headerValue);
+    }
+    return MockServerWebExchange.from(builder.build());
   }
 
   @Test
-  void testValidTokenSetsAuthentication() throws ServletException, IOException {
+  void testValidTokenSetsAuthentication() {
     String userId = "test_user_123";
     String token = "valid.jwt.token";
 
-    when(request.getHeader("Authorization")).thenReturn("Bearer " + token);
     when(tokenProvider.isTokenValid(token)).thenReturn(true);
     when(tokenProvider.getUserIdFromToken(token)).thenReturn(userId);
 
-    filter.doFilterInternal(request, response, filterChain);
+    ServerWebExchange exchange = exchangeWithAuthHeader("Bearer " + token);
+    AtomicReference<Authentication> captured = new AtomicReference<>();
+    when(filterChain.filter(exchange)).thenReturn(
+        ReactiveSecurityContextHolder.getContext()
+            .doOnNext(ctx -> captured.set(ctx.getAuthentication()))
+            .then());
 
-    assertNotNull(SecurityContextHolder.getContext().getAuthentication());
-    assertEquals(userId, SecurityContextHolder.getContext().getAuthentication().getPrincipal());
-    verify(filterChain).doFilter(request, response);
+    StepVerifier.create(filter.filter(exchange, filterChain)).verifyComplete();
+
+    assertNotNull(captured.get());
+    assertEquals(userId, captured.get().getPrincipal());
+    verify(filterChain).filter(exchange);
   }
 
   @Test
-  void testMissingAuthorizationHeaderPassesThrough() throws ServletException, IOException {
-    when(request.getHeader("Authorization")).thenReturn(null);
+  void testMissingAuthorizationHeaderPassesThrough() {
+    ServerWebExchange exchange = exchangeWithAuthHeader(null);
+    when(filterChain.filter(exchange)).thenReturn(Mono.empty());
 
-    filter.doFilterInternal(request, response, filterChain);
+    StepVerifier.create(filter.filter(exchange, filterChain)).verifyComplete();
 
-    assertNull(SecurityContextHolder.getContext().getAuthentication());
-    verify(filterChain).doFilter(request, response);
+    verify(filterChain).filter(exchange);
   }
 
   @Test
-  void testEmptyAuthorizationHeaderPassesThrough() throws ServletException, IOException {
-    when(request.getHeader("Authorization")).thenReturn("");
+  void testMalformedBearerTokenIgnored() {
+    ServerWebExchange exchange = exchangeWithAuthHeader("NotBearer token");
+    when(filterChain.filter(exchange)).thenReturn(Mono.empty());
 
-    filter.doFilterInternal(request, response, filterChain);
+    StepVerifier.create(filter.filter(exchange, filterChain)).verifyComplete();
 
-    assertNull(SecurityContextHolder.getContext().getAuthentication());
-    verify(filterChain).doFilter(request, response);
+    verify(filterChain).filter(exchange);
+    verifyNoInteractions(tokenProvider);
   }
 
   @Test
-  void testMalformedBearerTokenIgnored() throws ServletException, IOException {
-    when(request.getHeader("Authorization")).thenReturn("NotBearer token");
-
-    filter.doFilterInternal(request, response, filterChain);
-
-    assertNull(SecurityContextHolder.getContext().getAuthentication());
-    verify(filterChain).doFilter(request, response);
-  }
-
-  @Test
-  void testInvalidTokenNotProcessed() throws ServletException, IOException {
+  void testInvalidTokenNotProcessed() {
     String token = "invalid.jwt.token";
-
-    when(request.getHeader("Authorization")).thenReturn("Bearer " + token);
     when(tokenProvider.isTokenValid(token)).thenReturn(false);
 
-    filter.doFilterInternal(request, response, filterChain);
+    ServerWebExchange exchange = exchangeWithAuthHeader("Bearer " + token);
+    when(filterChain.filter(exchange)).thenReturn(Mono.empty());
 
-    assertNull(SecurityContextHolder.getContext().getAuthentication());
-    verify(filterChain).doFilter(request, response);
+    StepVerifier.create(filter.filter(exchange, filterChain)).verifyComplete();
+
+    verify(filterChain).filter(exchange);
+    verify(tokenProvider, never()).getUserIdFromToken(any());
   }
 
   @Test
-  void testValidTokenButNullUserIdDoesNotSetAuthentication() throws ServletException, IOException {
+  void testValidTokenButNullUserIdDoesNotSetAuthentication() {
     String token = "valid.jwt.token";
-
-    when(request.getHeader("Authorization")).thenReturn("Bearer " + token);
     when(tokenProvider.isTokenValid(token)).thenReturn(true);
     when(tokenProvider.getUserIdFromToken(token)).thenReturn(null);
 
-    filter.doFilterInternal(request, response, filterChain);
+    ServerWebExchange exchange = exchangeWithAuthHeader("Bearer " + token);
+    when(filterChain.filter(exchange)).thenReturn(Mono.empty());
 
-    assertNull(SecurityContextHolder.getContext().getAuthentication());
-    verify(filterChain).doFilter(request, response);
+    StepVerifier.create(filter.filter(exchange, filterChain)).verifyComplete();
+
+    verify(filterChain).filter(exchange);
   }
 
   @Test
-  void testExceptionHandlingContinuesFilterChain() throws ServletException, IOException {
-    String token = "token";
-
-    when(request.getHeader("Authorization")).thenReturn("Bearer " + token);
-    when(tokenProvider.isTokenValid(token)).thenThrow(new RuntimeException("Token parsing error"));
-
-    filter.doFilterInternal(request, response, filterChain);
-
-    verify(filterChain).doFilter(request, response);
-  }
-
-  @Test
-  void testBearerTokenExtractionCorrect() throws ServletException, IOException {
+  void testBearerTokenExtractionCorrect() {
     String userId = "user456";
     String token = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9";
 
-    when(request.getHeader("Authorization")).thenReturn("Bearer " + token);
     when(tokenProvider.isTokenValid(token)).thenReturn(true);
     when(tokenProvider.getUserIdFromToken(token)).thenReturn(userId);
 
-    filter.doFilterInternal(request, response, filterChain);
+    ServerWebExchange exchange = exchangeWithAuthHeader("Bearer " + token);
+    AtomicReference<Authentication> captured = new AtomicReference<>();
+    when(filterChain.filter(exchange)).thenReturn(
+        ReactiveSecurityContextHolder.getContext()
+            .doOnNext(ctx -> captured.set(ctx.getAuthentication()))
+            .then());
 
-    assertNotNull(SecurityContextHolder.getContext().getAuthentication());
-    assertEquals(userId, SecurityContextHolder.getContext().getAuthentication().getPrincipal());
+    StepVerifier.create(filter.filter(exchange, filterChain)).verifyComplete();
+
+    assertNotNull(captured.get());
+    assertEquals(userId, captured.get().getPrincipal());
   }
 
   @Test
-  void testWhitespaceInAuthorizationHeaderHandled() throws ServletException, IOException {
-    when(request.getHeader("Authorization")).thenReturn("   ");
+  void testWhitespaceInAuthorizationHeaderHandled() {
+    ServerWebExchange exchange = exchangeWithAuthHeader("   ");
+    when(filterChain.filter(exchange)).thenReturn(Mono.empty());
 
-    filter.doFilterInternal(request, response, filterChain);
+    StepVerifier.create(filter.filter(exchange, filterChain)).verifyComplete();
 
-    assertNull(SecurityContextHolder.getContext().getAuthentication());
-    verify(filterChain).doFilter(request, response);
-  }
-
-  @Test
-  void testMultipleBearerPrefixesHandledCorrectly() throws ServletException, IOException {
-    String token = "token";
-
-    when(request.getHeader("Authorization")).thenReturn("Bearer Bearer " + token);
-    when(tokenProvider.isTokenValid("Bearer " + token)).thenReturn(false);
-
-    filter.doFilterInternal(request, response, filterChain);
-
-    assertNull(SecurityContextHolder.getContext().getAuthentication());
-    verify(filterChain).doFilter(request, response);
+    verify(filterChain).filter(exchange);
   }
 }

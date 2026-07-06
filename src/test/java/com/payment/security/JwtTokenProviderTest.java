@@ -2,23 +2,27 @@ package com.payment.security;
 
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
-import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.boot.test.context.SpringBootTest;
-import org.springframework.test.context.ActiveProfiles;
+import org.springframework.test.util.ReflectionTestUtils;
 
 import static org.junit.jupiter.api.Assertions.*;
 
-@SpringBootTest
-@ActiveProfiles("test")
+/**
+ * {@link JwtTokenProvider} has no database dependency at all, so this stays a plain unit
+ * test - not a {@code @SpringBootTest} - avoiding the need to boot a full (Postgres-backed)
+ * application context just to sign a JWT.
+ */
 class JwtTokenProviderTest {
 
-  @Autowired
   private JwtTokenProvider tokenProvider;
 
   private String testUserId = "test_user_123";
 
   @BeforeEach
   void setUp() {
+    tokenProvider = new JwtTokenProvider();
+    ReflectionTestUtils.setField(tokenProvider, "jwtSecret",
+        "test-secret-key-at-least-32-characters-long-for-hs256");
+    ReflectionTestUtils.setField(tokenProvider, "jwtExpirationMs", 3600000L);
     assertNotNull(tokenProvider);
   }
 

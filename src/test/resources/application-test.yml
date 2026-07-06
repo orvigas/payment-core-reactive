@@ -1,19 +1,10 @@
 spring:
-  datasource:
-    url: jdbc:h2:mem:testdb
-    driver-class-name: org.h2.Driver
-    username: sa
-    password:
-
-  # Migrations under db/migration are Postgres-only (BIGSERIAL, INET, JSONB); skip them here
-  # and let Hibernate generate the schema straight from the entities against H2 instead.
+  # r2dbc/flyway connection details are injected at runtime by the Testcontainers Postgres
+  # instance each test class starts (see AbstractIntegrationTest's @ServiceConnection) - not
+  # set here, since the container's host/port are only known once it starts.
   flyway:
-    enabled: false
-
-  jpa:
-    database-platform: org.hibernate.dialect.H2Dialect
-    hibernate:
-      ddl-auto: create-drop
+    enabled: true
+    locations: classpath:db/migration
 
   kafka:
     bootstrap-servers: localhost:9092

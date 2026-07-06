@@ -12,11 +12,13 @@ import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
+import org.springframework.transaction.reactive.TransactionalOperator;
 
 import java.math.BigDecimal;
 import java.time.LocalDateTime;
-import java.util.Optional;
 import java.util.UUID;
+
+import reactor.core.publisher.Mono;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
@@ -37,6 +39,9 @@ public class KafkaConsumersIntegrationTest {
   @Mock
   private PaymentProducer paymentProducer;
 
+  @Mock
+  private TransactionalOperator transactionalOperator;
+
   @InjectMocks
   private ChargingConsumer chargingConsumer;
 
@@ -54,6 +59,9 @@ public class KafkaConsumersIntegrationTest {
   @BeforeEach
   void setUp() {
     analyticsConsumer = new AnalyticsConsumer();
+
+    lenient().when(transactionalOperator.transactional(any(Mono.class)))
+        .thenAnswer(invocation -> invocation.getArgument(0));
 
     initiatedEvent = PaymentInitiatedEvent.builder()
         .paymentId("pay_full_test")
@@ -91,8 +99,8 @@ public class KafkaConsumersIntegrationTest {
 
   @Test
   void testFullPaymentFlow_Success() {
-    when(paymentRepository.findByPaymentId("pay_full_test")).thenReturn(Optional.of(payment));
-    when(paymentRepository.save(any())).thenReturn(payment);
+    lenient().when(paymentRepository.findByPaymentId("pay_full_test")).thenReturn(Mono.just(payment));
+    lenient().when(paymentRepository.save(any())).thenReturn(Mono.just(payment));
 
     // Step 1: ChargingConsumer processes initiated event
     chargingConsumer.consumePaymentInitiated(initiatedEvent, null);
@@ -114,8 +122,8 @@ public class KafkaConsumersIntegrationTest {
 
   @Test
   void testFullPaymentFlow_Failure() {
-    when(paymentRepository.findByPaymentId("pay_full_test")).thenReturn(Optional.of(payment));
-    when(paymentRepository.save(any())).thenReturn(payment);
+    lenient().when(paymentRepository.findByPaymentId("pay_full_test")).thenReturn(Mono.just(payment));
+    lenient().when(paymentRepository.save(any())).thenReturn(Mono.just(payment));
 
     // Step 1: ChargingConsumer processes initiated event
     chargingConsumer.consumePaymentInitiated(initiatedEvent, null);
@@ -174,7 +182,7 @@ public class KafkaConsumersIntegrationTest {
 
   @Test
   void testConsumerErrorHandling() {
-    when(paymentRepository.findByPaymentId("pay_full_test")).thenReturn(Optional.empty());
+    when(paymentRepository.findByPaymentId("pay_full_test")).thenReturn(Mono.empty());
 
     assertThrows(RuntimeException.class, () -> {
       chargingConsumer.consumePaymentInitiated(initiatedEvent, null);

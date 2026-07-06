@@ -1,12 +1,13 @@
 package com.payment.services;
 
 import com.payment.contracts.CreatePaymentRequest;
+import com.payment.events.PaymentInitiatedEvent;
+import com.payment.kafka.PaymentProducer;
 import com.payment.models.Payment;
 import com.payment.models.PaymentStatus;
 import com.payment.errors.InvalidPaymentException;
 import com.payment.errors.PaymentAccessDeniedException;
 import com.payment.errors.PaymentNotFoundException;
-import com.payment.events.PaymentInitiatedEvent;
 import com.payment.observability.CustomMetrics;
 import com.payment.repositories.PaymentRepository;
 import org.junit.jupiter.api.BeforeEach;
@@ -15,13 +16,12 @@ import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
-import org.springframework.context.ApplicationEventPublisher;
 import java.math.BigDecimal;
-import java.util.Optional;
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ExecutionException;
 
-import static org.junit.jupiter.api.Assertions.*;
+import reactor.core.publisher.Mono;
+import reactor.test.StepVerifier;
+
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.*;
 
 /**
@@ -39,7 +39,7 @@ public class PaymentServiceTest {
   private PaymentValidator paymentValidator;
 
   @Mock
-  private ApplicationEventPublisher applicationEventPublisher;
+  private PaymentProducer paymentProducer;
 
   @Mock
   private CustomMetrics customMetrics;
@@ -65,32 +65,28 @@ public class PaymentServiceTest {
     savedPayment.setPaymentId("pay_123");
     savedPayment.setStatus(PaymentStatus.PENDING);
 
-    when(paymentRepository.save(any())).thenReturn(savedPayment);
+    when(paymentRepository.save(any())).thenReturn(Mono.just(savedPayment));
 
-    // Act
-    var response = paymentService.createPayment(validRequest, "user123");
+    // Act & Assert
+    StepVerifier.create(paymentService.createPayment(validRequest, "user123"))
+        .assertNext(response -> {
+          org.junit.jupiter.api.Assertions.assertEquals("pay_123", response.paymentId());
+          org.junit.jupiter.api.Assertions.assertEquals(PaymentStatus.PENDING, response.status());
+        })
+        .verifyComplete();
 
-    // Assert
-    assertNotNull(response);
-    assertEquals("pay_123", response.paymentId());
-    assertEquals(PaymentStatus.PENDING, response.status());
     verify(paymentRepository, times(1)).save(any());
-    // Published as an application event, not sent to Kafka directly, so the send only
-    // happens once this transaction commits - see PaymentProducer.onPaymentInitiated.
-    verify(applicationEventPublisher).publishEvent(any(PaymentInitiatedEvent.class));
+    // Published only once the save() Mono completes - see PaymentService.publishPaymentInitiated.
+    verify(paymentProducer).publishPaymentInitiated(any(PaymentInitiatedEvent.class));
   }
 
   @Test
   void testCreatePaymentUsesAuthenticatedOwner() {
     // Arrange
-    Payment savedPayment = new Payment();
-    savedPayment.setPaymentId("pay_123");
-    savedPayment.setStatus(PaymentStatus.PENDING);
-
-    when(paymentRepository.save(any())).thenAnswer(invocation -> invocation.getArgument(0));
+    when(paymentRepository.save(any())).thenAnswer(invocation -> Mono.just(invocation.getArgument(0)));
 
     // Act
-    paymentService.createPayment(validRequest, "authenticated-user");
+    paymentService.createPayment(validRequest, "authenticated-user").block();
 
     // Assert - the owner comes from the authenticated caller, never the request body
     verify(paymentRepository).save(argThat(payment -> "authenticated-user".equals(payment.getUserId())));
@@ -99,12 +95,12 @@ public class PaymentServiceTest {
   @Test
   void testGetPaymentNotFound() {
     // Arrange
-    when(paymentRepository.findByPaymentId("invalid")).thenReturn(Optional.empty());
+    when(paymentRepository.findByPaymentId("invalid")).thenReturn(Mono.empty());
 
     // Act & Assert
-    assertThrows(PaymentNotFoundException.class, () -> {
-      paymentService.getPayment("invalid", "user123");
-    });
+    StepVerifier.create(paymentService.getPayment("invalid", "user123"))
+        .expectError(PaymentNotFoundException.class)
+        .verify();
   }
 
   @Test
@@ -115,12 +111,12 @@ public class PaymentServiceTest {
     payment.setUserId("owner");
     payment.setStatus(PaymentStatus.COMPLETED);
 
-    when(paymentRepository.findByPaymentId("pay_123")).thenReturn(Optional.of(payment));
+    when(paymentRepository.findByPaymentId("pay_123")).thenReturn(Mono.just(payment));
 
     // Act & Assert
-    assertThrows(PaymentAccessDeniedException.class, () -> {
-      paymentService.getPayment("pay_123", "someone-else");
-    });
+    StepVerifier.create(paymentService.getPayment("pay_123", "someone-else"))
+        .expectError(PaymentAccessDeniedException.class)
+        .verify();
   }
 
   @Test
@@ -131,27 +127,26 @@ public class PaymentServiceTest {
     payment.setUserId("user123");
     payment.setStatus(PaymentStatus.PENDING);
 
-    when(paymentRepository.findByPaymentId("pay_123")).thenReturn(Optional.of(payment));
-    when(paymentRepository.save(any())).thenReturn(payment);
+    when(paymentRepository.findByPaymentId("pay_123")).thenReturn(Mono.just(payment));
+    when(paymentRepository.save(any())).thenReturn(Mono.just(payment));
 
-    // Act
-    var response = paymentService.confirmPayment("pay_123", "user123");
+    // Act & Assert
+    StepVerifier.create(paymentService.confirmPayment("pay_123", "user123"))
+        .assertNext(response -> org.junit.jupiter.api.Assertions.assertEquals("pay_123", response.paymentId()))
+        .verifyComplete();
 
-    // Assert
-    assertNotNull(response);
-    assertEquals("pay_123", response.paymentId());
     verify(paymentRepository, times(2)).save(any());
   }
 
   @Test
   void testConfirmPaymentNotFound() {
     // Arrange
-    when(paymentRepository.findByPaymentId("invalid")).thenReturn(Optional.empty());
+    when(paymentRepository.findByPaymentId("invalid")).thenReturn(Mono.empty());
 
     // Act & Assert
-    assertThrows(PaymentNotFoundException.class, () -> {
-      paymentService.confirmPayment("invalid", "user123");
-    });
+    StepVerifier.create(paymentService.confirmPayment("invalid", "user123"))
+        .expectError(PaymentNotFoundException.class)
+        .verify();
   }
 
   @Test
@@ -162,12 +157,12 @@ public class PaymentServiceTest {
     payment.setUserId("owner");
     payment.setStatus(PaymentStatus.PENDING);
 
-    when(paymentRepository.findByPaymentId("pay_123")).thenReturn(Optional.of(payment));
+    when(paymentRepository.findByPaymentId("pay_123")).thenReturn(Mono.just(payment));
 
     // Act & Assert
-    assertThrows(PaymentAccessDeniedException.class, () -> {
-      paymentService.confirmPayment("pay_123", "someone-else");
-    });
+    StepVerifier.create(paymentService.confirmPayment("pay_123", "someone-else"))
+        .expectError(PaymentAccessDeniedException.class)
+        .verify();
     verify(paymentRepository, never()).save(any());
   }
 
@@ -179,12 +174,12 @@ public class PaymentServiceTest {
     payment.setUserId("user123");
     payment.setStatus(PaymentStatus.COMPLETED);
 
-    when(paymentRepository.findByPaymentId("pay_123")).thenReturn(Optional.of(payment));
+    when(paymentRepository.findByPaymentId("pay_123")).thenReturn(Mono.just(payment));
 
     // Act & Assert
-    assertThrows(InvalidPaymentException.class, () -> {
-      paymentService.confirmPayment("pay_123", "user123");
-    });
+    StepVerifier.create(paymentService.confirmPayment("pay_123", "user123"))
+        .expectError(InvalidPaymentException.class)
+        .verify();
   }
 
   @Test
@@ -195,12 +190,12 @@ public class PaymentServiceTest {
     payment.setUserId("user123");
     payment.setStatus(PaymentStatus.REFUNDED);
 
-    when(paymentRepository.findByPaymentId("pay_123")).thenReturn(Optional.of(payment));
+    when(paymentRepository.findByPaymentId("pay_123")).thenReturn(Mono.just(payment));
 
     // Act & Assert
-    assertThrows(InvalidPaymentException.class, () -> {
-      paymentService.confirmPayment("pay_123", "user123");
-    });
+    StepVerifier.create(paymentService.confirmPayment("pay_123", "user123"))
+        .expectError(InvalidPaymentException.class)
+        .verify();
   }
 
   @Test
@@ -211,27 +206,26 @@ public class PaymentServiceTest {
     payment.setUserId("user123");
     payment.setStatus(PaymentStatus.COMPLETED);
 
-    when(paymentRepository.findByPaymentId("pay_123")).thenReturn(Optional.of(payment));
-    when(paymentRepository.save(any())).thenReturn(payment);
+    when(paymentRepository.findByPaymentId("pay_123")).thenReturn(Mono.just(payment));
+    when(paymentRepository.save(any())).thenReturn(Mono.just(payment));
 
-    // Act
-    var response = paymentService.refundPayment("pay_123", "user123");
+    // Act & Assert
+    StepVerifier.create(paymentService.refundPayment("pay_123", "user123"))
+        .assertNext(response -> org.junit.jupiter.api.Assertions.assertEquals("pay_123", response.paymentId()))
+        .verifyComplete();
 
-    // Assert
-    assertNotNull(response);
-    assertEquals("pay_123", response.paymentId());
     verify(paymentRepository, times(1)).save(any());
   }
 
   @Test
   void testRefundPaymentNotFound() {
     // Arrange
-    when(paymentRepository.findByPaymentId("invalid")).thenReturn(Optional.empty());
+    when(paymentRepository.findByPaymentId("invalid")).thenReturn(Mono.empty());
 
     // Act & Assert
-    assertThrows(PaymentNotFoundException.class, () -> {
-      paymentService.refundPayment("invalid", "user123");
-    });
+    StepVerifier.create(paymentService.refundPayment("invalid", "user123"))
+        .expectError(PaymentNotFoundException.class)
+        .verify();
   }
 
   @Test
@@ -242,12 +236,12 @@ public class PaymentServiceTest {
     payment.setUserId("owner");
     payment.setStatus(PaymentStatus.COMPLETED);
 
-    when(paymentRepository.findByPaymentId("pay_123")).thenReturn(Optional.of(payment));
+    when(paymentRepository.findByPaymentId("pay_123")).thenReturn(Mono.just(payment));
 
     // Act & Assert
-    assertThrows(PaymentAccessDeniedException.class, () -> {
-      paymentService.refundPayment("pay_123", "someone-else");
-    });
+    StepVerifier.create(paymentService.refundPayment("pay_123", "someone-else"))
+        .expectError(PaymentAccessDeniedException.class)
+        .verify();
     verify(paymentRepository, never()).save(any());
   }
 
@@ -259,12 +253,12 @@ public class PaymentServiceTest {
     payment.setUserId("user123");
     payment.setStatus(PaymentStatus.PENDING);
 
-    when(paymentRepository.findByPaymentId("pay_123")).thenReturn(Optional.of(payment));
+    when(paymentRepository.findByPaymentId("pay_123")).thenReturn(Mono.just(payment));
 
     // Act & Assert
-    assertThrows(InvalidPaymentException.class, () -> {
-      paymentService.refundPayment("pay_123", "user123");
-    });
+    StepVerifier.create(paymentService.refundPayment("pay_123", "user123"))
+        .expectError(InvalidPaymentException.class)
+        .verify();
   }
 
   @Test
@@ -275,12 +269,12 @@ public class PaymentServiceTest {
     payment.setUserId("user123");
     payment.setStatus(PaymentStatus.PROCESSING);
 
-    when(paymentRepository.findByPaymentId("pay_123")).thenReturn(Optional.of(payment));
+    when(paymentRepository.findByPaymentId("pay_123")).thenReturn(Mono.just(payment));
 
     // Act & Assert
-    assertThrows(InvalidPaymentException.class, () -> {
-      paymentService.refundPayment("pay_123", "user123");
-    });
+    StepVerifier.create(paymentService.refundPayment("pay_123", "user123"))
+        .expectError(InvalidPaymentException.class)
+        .verify();
   }
 
   @Test
@@ -291,12 +285,12 @@ public class PaymentServiceTest {
     payment.setUserId("user123");
     payment.setStatus(PaymentStatus.REFUNDED);
 
-    when(paymentRepository.findByPaymentId("pay_123")).thenReturn(Optional.of(payment));
+    when(paymentRepository.findByPaymentId("pay_123")).thenReturn(Mono.just(payment));
 
     // Act & Assert
-    assertThrows(InvalidPaymentException.class, () -> {
-      paymentService.refundPayment("pay_123", "user123");
-    });
+    StepVerifier.create(paymentService.refundPayment("pay_123", "user123"))
+        .expectError(InvalidPaymentException.class)
+        .verify();
   }
 
   @Test
@@ -311,10 +305,10 @@ public class PaymentServiceTest {
     doThrow(new InvalidPaymentException("Amount must be positive"))
         .when(paymentValidator).validateCreatePaymentRequest(any());
 
-    // Act & Assert
-    assertThrows(InvalidPaymentException.class, () -> {
-      paymentService.createPayment(invalidRequest, "user123");
-    });
+    // Act & Assert - validation runs synchronously before any Mono is built, so the exception
+    // surfaces immediately rather than as an error signal.
+    org.junit.jupiter.api.Assertions.assertThrows(InvalidPaymentException.class,
+        () -> paymentService.createPayment(invalidRequest, "user123"));
   }
 
   @Test
@@ -326,15 +320,16 @@ public class PaymentServiceTest {
     payment.setStatus(PaymentStatus.COMPLETED);
     payment.setAmount(new BigDecimal("1000.00"));
 
-    when(paymentRepository.findByPaymentId("pay_123")).thenReturn(Optional.of(payment));
+    when(paymentRepository.findByPaymentId("pay_123")).thenReturn(Mono.just(payment));
 
-    // Act
-    var response = paymentService.getPayment("pay_123", "user123");
+    // Act & Assert
+    StepVerifier.create(paymentService.getPayment("pay_123", "user123"))
+        .assertNext(response -> {
+          org.junit.jupiter.api.Assertions.assertEquals("pay_123", response.paymentId());
+          org.junit.jupiter.api.Assertions.assertEquals(PaymentStatus.COMPLETED, response.status());
+        })
+        .verifyComplete();
 
-    // Assert
-    assertNotNull(response);
-    assertEquals("pay_123", response.paymentId());
-    assertEquals(PaymentStatus.COMPLETED, response.status());
     verify(paymentRepository, times(1)).findByPaymentId("pay_123");
   }
 
@@ -353,38 +348,38 @@ public class PaymentServiceTest {
     savedPayment.setUserId("user456");
     savedPayment.setAmount(new BigDecimal("2500.50"));
 
-    when(paymentRepository.save(any())).thenReturn(savedPayment);
+    when(paymentRepository.save(any())).thenReturn(Mono.just(savedPayment));
 
-    // Act
-    var response = paymentService.createPayment(request, "user456");
-
-    // Assert
-    assertNotNull(response);
-    assertEquals("pay_456", response.paymentId());
-    assertEquals("user456", response.userId());
-    assertEquals(new BigDecimal("2500.50"), response.amount());
+    // Act & Assert
+    StepVerifier.create(paymentService.createPayment(request, "user456"))
+        .assertNext(response -> {
+          org.junit.jupiter.api.Assertions.assertEquals("pay_456", response.paymentId());
+          org.junit.jupiter.api.Assertions.assertEquals("user456", response.userId());
+          org.junit.jupiter.api.Assertions.assertEquals(new BigDecimal("2500.50"), response.amount());
+        })
+        .verifyComplete();
   }
 
   @Test
-  void testChargePaymentAsyncSuccess() throws ExecutionException, InterruptedException {
+  void testChargePaymentAsyncSuccess() {
     // Arrange - stub the simulated processor so the outcome is deterministic
     Payment payment = new Payment();
     payment.setPaymentId("pay_123");
     payment.setStatus(PaymentStatus.PENDING);
     payment.setAmount(new BigDecimal("1000.00"));
 
-    when(paymentRepository.findByPaymentId("pay_123")).thenReturn(Optional.of(payment));
-    when(paymentRepository.save(any())).thenReturn(payment);
+    when(paymentRepository.findByPaymentId("pay_123")).thenReturn(Mono.just(payment));
+    when(paymentRepository.save(any())).thenReturn(Mono.just(payment));
 
     PaymentService spyService = spy(paymentService);
-    doReturn(true).when(spyService).callExternalProcessor(any());
+    doReturn(Mono.just(true)).when(spyService).callExternalProcessor(any());
 
-    // Act
-    CompletableFuture<com.payment.contracts.PaymentResponse> result = spyService.chargePaymentAsync("pay_123");
+    // Act & Assert
+    StepVerifier.create(spyService.chargePaymentAsync("pay_123"))
+        .assertNext(response -> org.junit.jupiter.api.Assertions.assertNotNull(response))
+        .verifyComplete();
 
-    // Assert - wait for completion
-    assertNotNull(result.get());
-    assertEquals(PaymentStatus.COMPLETED, payment.getStatus());
+    org.junit.jupiter.api.Assertions.assertEquals(PaymentStatus.COMPLETED, payment.getStatus());
     verify(customMetrics, times(1)).startChargeProcessing();
     verify(customMetrics, times(1)).incrementChargeSuccess();
     verify(customMetrics, times(1)).recordChargeProcessing(any());
@@ -397,17 +392,16 @@ public class PaymentServiceTest {
     payment.setPaymentId("pay_123");
     payment.setStatus(PaymentStatus.PENDING);
 
-    when(paymentRepository.findByPaymentId("pay_123")).thenReturn(Optional.of(payment));
+    when(paymentRepository.findByPaymentId("pay_123")).thenReturn(Mono.just(payment));
 
     PaymentService spyService = spy(paymentService);
-    doReturn(false).when(spyService).callExternalProcessor(any());
+    doReturn(Mono.just(false)).when(spyService).callExternalProcessor(any());
 
-    // Act
-    CompletableFuture<com.payment.contracts.PaymentResponse> result = spyService.chargePaymentAsync("pay_123");
+    // Act & Assert
+    StepVerifier.create(spyService.chargePaymentAsync("pay_123"))
+        .expectError(RuntimeException.class)
+        .verify();
 
-    // Assert
-    ExecutionException ex = assertThrows(ExecutionException.class, () -> result.get());
-    assertInstanceOf(RuntimeException.class, ex.getCause());
     verify(customMetrics, times(1)).incrementChargeFailure();
     verify(customMetrics, times(1)).recordChargeProcessing(any());
     verify(paymentRepository, never()).save(any());
@@ -416,41 +410,43 @@ public class PaymentServiceTest {
   @Test
   void testChargePaymentAsyncNotFound() {
     // Arrange
-    when(paymentRepository.findByPaymentId("invalid")).thenReturn(Optional.empty());
+    when(paymentRepository.findByPaymentId("invalid")).thenReturn(Mono.empty());
 
     // Act & Assert
-    CompletableFuture<com.payment.contracts.PaymentResponse> result = paymentService.chargePaymentAsync("invalid");
-    assertThrows(ExecutionException.class, () -> result.get());
+    StepVerifier.create(paymentService.chargePaymentAsync("invalid"))
+        .expectError(PaymentNotFoundException.class)
+        .verify();
   }
 
   @Test
-  void testChargerFallbackReturnsCurrentPaymentState() throws ExecutionException, InterruptedException {
+  void testChargerFallbackReturnsCurrentPaymentState() {
     // Arrange
     Payment payment = new Payment();
     payment.setPaymentId("pay_123");
     payment.setStatus(PaymentStatus.PENDING);
 
-    when(paymentRepository.findByPaymentId("pay_123")).thenReturn(Optional.of(payment));
+    when(paymentRepository.findByPaymentId("pay_123")).thenReturn(Mono.just(payment));
 
-    // Act
-    CompletableFuture<com.payment.contracts.PaymentResponse> result = paymentService.chargerFallback("pay_123",
-        new RuntimeException("circuit breaker open"));
+    // Act & Assert - payment is returned unchanged so the charge can be retried later
+    StepVerifier.create(paymentService.chargerFallback("pay_123", new RuntimeException("circuit breaker open")))
+        .assertNext(response -> {
+          org.junit.jupiter.api.Assertions.assertEquals("pay_123", response.paymentId());
+          org.junit.jupiter.api.Assertions.assertEquals(PaymentStatus.PENDING, response.status());
+        })
+        .verifyComplete();
 
-    // Assert - payment is returned unchanged so the charge can be retried later
-    assertEquals("pay_123", result.get().paymentId());
-    assertEquals(PaymentStatus.PENDING, result.get().status());
     verify(customMetrics, times(1)).incrementChargeFailure();
   }
 
   @Test
   void testChargerFallbackPaymentNotFound() {
     // Arrange
-    when(paymentRepository.findByPaymentId("invalid")).thenReturn(Optional.empty());
+    when(paymentRepository.findByPaymentId("invalid")).thenReturn(Mono.empty());
 
     // Act & Assert
-    assertThrows(PaymentNotFoundException.class, () -> {
-      paymentService.chargerFallback("invalid", new RuntimeException("circuit breaker open"));
-    });
+    StepVerifier.create(paymentService.chargerFallback("invalid", new RuntimeException("circuit breaker open")))
+        .expectError(PaymentNotFoundException.class)
+        .verify();
   }
 
 }

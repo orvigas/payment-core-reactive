@@ -7,7 +7,7 @@ import org.springframework.kafka.annotation.KafkaListener;
 import org.springframework.messaging.handler.annotation.Header;
 import org.springframework.messaging.handler.annotation.Payload;
 import org.springframework.stereotype.Component;
-import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.reactive.TransactionalOperator;
 
 import com.payment.events.PaymentChargedEvent;
 import com.payment.events.PaymentInitiatedEvent;
@@ -17,6 +17,7 @@ import com.payment.repositories.PaymentRepository;
 
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import reactor.core.publisher.Mono;
 
 /**
  * Consumer for processing payment charging events.
@@ -37,6 +38,7 @@ public class ChargingConsumer {
 
   private final PaymentRepository paymentRepository;
   private final PaymentProducer paymentProducer;
+  private final TransactionalOperator transactionalOperator;
 
   /**
    * Consumes payment initiated events and processes the charge.
@@ -48,56 +50,56 @@ public class ChargingConsumer {
    * COMPLETED
    * or FAILED. Publishes a payment charged event with the result.
    *
+   * <p>The two saves (PROCESSING, then COMPLETED/FAILED) have to commit together - a crash
+   * between them must never leave a payment stuck in PROCESSING. {@code @KafkaListener} methods
+   * have to stay {@code void}/synchronous, and a reactive-only transaction manager can't back a
+   * non-{@code Publisher} return type, so {@code @Transactional} doesn't work here the way it did
+   * under JPA; the chain is composed by hand instead and wrapped with the injected
+   * {@link TransactionalOperator} before blocking on it. Blocking is safe on this thread - it's a
+   * dedicated Kafka consumer thread, not a shared Netty event-loop thread.
+   *
    * @param event         the payment initiation event containing payment details
    * @param correlationId optional correlation ID for request tracing
    * @throws RuntimeException if payment is not found or an error occurs during
    *                          processing
    */
   @KafkaListener(topics = KafkaTopics.PAYMENT_INITIATED, groupId = KafkaTopics.CHARGING_GROUP, containerFactory = "kafkaListenerContainerFactory")
-  @Transactional
   public void consumePaymentInitiated(
       @Payload PaymentInitiatedEvent event,
       @Header(name = "correlation_id", required = false) String correlationId) {
 
     log.info("ChargingConsumer: Processing PaymentInitiatedEvent for payment: {}", event.getPaymentId());
 
-    try {
-      // Fetch payment from DB
-      Payment payment = paymentRepository.findByPaymentId(event.getPaymentId())
-          .orElseThrow(() -> new RuntimeException("Payment not found: " + event.getPaymentId()));
+    Mono<Payment> chargeChain = paymentRepository.findByPaymentId(event.getPaymentId())
+        .switchIfEmpty(Mono.error(new RuntimeException("Payment not found: " + event.getPaymentId())))
+        .flatMap(payment -> {
+          payment.setStatus(PaymentStatus.PROCESSING);
+          return paymentRepository.save(payment);
+        })
+        .doOnNext(payment -> log.debug("Payment marked as PROCESSING: {}", event.getPaymentId()))
+        .flatMap(payment -> {
+          boolean chargeSuccessful = processCharge(event);
+          payment.setStatus(chargeSuccessful ? PaymentStatus.COMPLETED : PaymentStatus.FAILED);
+          return paymentRepository.save(payment);
+        })
+        .doOnNext(payment -> log.debug("Payment status updated to {}: {}", payment.getStatus(), event.getPaymentId()));
 
-      // Update status to PROCESSING
-      payment.setStatus(PaymentStatus.PROCESSING);
-      paymentRepository.save(payment);
-      log.debug("Payment marked as PROCESSING: {}", event.getPaymentId());
+    Payment charged = transactionalOperator.transactional(chargeChain)
+        .doOnError(e -> log.error("ChargingConsumer: Error processing payment: {}", event.getPaymentId(), e))
+        .block();
 
-      // Simulate external processor call
-      boolean chargeSuccessful = processCharge(event);
+    PaymentChargedEvent chargedEvent = PaymentChargedEvent.builder()
+        .paymentId(event.getPaymentId())
+        .transactionId(UUID.randomUUID().toString())
+        .chargedAt(LocalDateTime.now())
+        .success(charged.getStatus() == PaymentStatus.COMPLETED)
+        .correlationId(event.getCorrelationId())
+        .errorMessage(charged.getStatus() == PaymentStatus.COMPLETED ? null : "Simulated charge failure")
+        .build();
 
-      // Update payment status based on charge result
-      payment.setStatus(chargeSuccessful ? PaymentStatus.COMPLETED : PaymentStatus.FAILED);
-      paymentRepository.save(payment);
-      log.debug("Payment status updated to {}: {}", payment.getStatus(), event.getPaymentId());
+    paymentProducer.publishPaymentCharged(chargedEvent);
 
-      // Publish result event
-      PaymentChargedEvent chargedEvent = PaymentChargedEvent.builder()
-          .paymentId(event.getPaymentId())
-          .transactionId(UUID.randomUUID().toString())
-          .chargedAt(LocalDateTime.now())
-          .success(chargeSuccessful)
-          .correlationId(event.getCorrelationId())
-          .errorMessage(chargeSuccessful ? null : "Simulated charge failure")
-          .build();
-
-      paymentProducer.publishPaymentCharged(chargedEvent);
-
-      log.info("ChargingConsumer: Completed for payment: {}", event.getPaymentId());
-
-    } catch (Exception e) {
-      log.error("ChargingConsumer: Error processing payment: {}", event.getPaymentId(), e);
-      // In production: publish PaymentFailedEvent
-      throw new RuntimeException(e);
-    }
+    log.info("ChargingConsumer: Completed for payment: {}", event.getPaymentId());
   }
 
   /**

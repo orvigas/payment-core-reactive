@@ -10,7 +10,7 @@ A payment processing service built with Spring Boot 3, PostgreSQL, and Apache Ka
 |---|---|
 | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Layered design, data model, payment lifecycle, Kafka event flow, key design decisions |
 | [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) | Build, Docker Compose topology, configuration, database reset behavior, production checklist |
-| [docs/PERFORMANCE.md](docs/PERFORMANCE.md) | Tuning values (HikariCP, Hibernate, Kafka), resilience thresholds, load testing and measurement workflow |
+| [docs/PERFORMANCE.md](docs/PERFORMANCE.md) | Tuning values (R2DBC connection pool, Kafka), resilience thresholds, load testing and measurement workflow |
 | [docs/SECURITY.md](docs/SECURITY.md) | Authentication flow, endpoint authorization, rate limiting, known gaps before production |
 | [loadtest/README.md](loadtest/README.md) | k6 test scenarios, seeding, thresholds, troubleshooting |
 | [docs/INSOMNIA-COLLECTION.md](docs/INSOMNIA-COLLECTION.md) | Importable API collection for manual testing |
@@ -36,13 +36,13 @@ A payment processing service built with Spring Boot 3, PostgreSQL, and Apache Ka
 | Area | Technology |
 |---|---|
 | Language / Framework | Java 21 LTS, Spring Boot 3.5.16 (Spring 6.2.x) |
-| Persistence | PostgreSQL 15, Spring Data JPA (Hibernate), Flyway migrations, HikariCP |
+| Persistence | PostgreSQL 15, Spring Data R2DBC, Flyway migrations, r2dbc-pool |
 | Security | Spring Security, JWT (jjwt, HMAC-SHA256), BCrypt |
 | Messaging | Apache Kafka (Confluent images), Spring Kafka 3.3.16, JSON serialization |
 | Resilience | Resilience4j (circuit breaker, retry, time limiter, rate limiter) |
 | Observability | Spring Boot Actuator, Micrometer, Prometheus, Jaeger (via Zipkin protocol), Grafana, Loki (via loki-logback-appender) |
 | API docs | springdoc-openapi 2.8.6 (2.8.x is required for Spring Boot 3.5; older versions fail at runtime) |
-| Testing | JUnit 5, Mockito, H2 in-memory database, embedded Kafka (spring-kafka-test), JaCoCo 0.8.12 |
+| Testing | JUnit 5, Mockito, Testcontainers Postgres, embedded Kafka (spring-kafka-test), StepVerifier (reactor-test), JaCoCo 0.8.12 |
 | Build / Runtime | Maven 3.8+, Docker, Docker Compose, Lombok |
 
 ## Quick Start
@@ -158,7 +158,7 @@ Controllers (PaymentController, AuthController)
   |
 Services (PaymentService, PaymentValidator)     -- @Transactional business logic
   |                          \
-Repositories (JPA)            PaymentProducer -> Kafka topics
+Repositories (R2DBC)          PaymentProducer -> Kafka topics
   |                                                 |
 PostgreSQL (Flyway V001-V008)      ChargingConsumer / NotificationConsumer / AnalyticsConsumer
 ```
@@ -178,7 +178,7 @@ src/main/java/com/payment/
 ├── errors/          # GlobalExceptionHandler + custom exceptions
 ├── events/          # Payment*Event records published to Kafka
 ├── kafka/           # PaymentProducer, consumers, KafkaTopics constants
-├── models/          # Payment, PaymentStatus, User, Role (JPA)
+├── models/          # Payment, PaymentStatus, User, Role (R2DBC entities)
 ├── observability/   # CustomMetrics (Micrometer counters, timers, gauges)
 ├── repositories/    # PaymentRepository, UserRepository
 ├── security/        # JwtTokenProvider, JwtAuthenticationFilter, CustomUserDetailsService
@@ -216,7 +216,7 @@ Kafka and Jaeger endpoints are set directly in `docker-compose.yml`, not through
 
 ### Database
 
-The schema is owned by Flyway (`src/main/resources/db/migration/`, currently V001 through V008); Hibernate runs with `ddl-auto: validate` and fails fast if entity mappings drift from the migrated schema. Never edit an applied migration — add a new `Vnnn__description.sql` instead. The development default recreates the schema on every startup; [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) covers the flags that must change before touching a real database.
+The schema is owned by Flyway (`src/main/resources/db/migration/`, currently V001 through V010), the sole source of truth for the database structure. Never edit an applied migration — add a new `Vnnn__description.sql` instead; Flyway tracks applied migrations and will fail at startup if a checksum changes. R2DBC entities are mapped to tables and columns via annotations; keep them in sync with the migrations, but there's no automatic schema validation — the contract is enforced by code review and tests. The development default recreates the schema on every startup; [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) covers the flags that must change before touching a real database.
 
 ### Kafka
 
@@ -233,7 +233,7 @@ mvn clean test jacoco:report                  # with coverage report
 open target/site/jacoco/index.html
 ```
 
-- Integration tests run against an H2 in-memory database and an embedded Kafka broker (`@EmbeddedKafka`), activated by `@ActiveProfiles("test")` and `src/test/resources/application-test.yml`. No external services are needed to run the suite.
+- Integration tests run against a real Postgres instance via Testcontainers (started on-demand in containers) and an embedded Kafka broker (`@EmbeddedKafka`), activated by `@ActiveProfiles("test")` and `src/test/resources/application-test.yml`. R2DBC has no in-memory equivalent to H2, and the project relies on Postgres-specific features (native transactions, array columns, the UUID type) that H2 doesn't replicate. Requires Docker or a compatible container runtime.
 - The build enforces a 95% instruction coverage minimum via the JaCoCo `check` goal bound to `mvn verify`.
 
 ## Observability and Load Testing
@@ -289,22 +289,19 @@ Targets: p50 100 ms, p95 500 ms, p99 1 s for authenticated payment creation. The
 ### Changing the database schema
 
 1. Create the next `Vnnn__description.sql` migration in `src/main/resources/db/migration/`; never modify an applied one (Flyway checksums fail on startup otherwise).
-2. Update the JPA entity in `com.payment.models` and any affected contracts and validators.
-3. Restart the app; Flyway applies the pending migration and Hibernate validates the mappings against it.
+2. Update the R2DBC entity in `com.payment.models` (table, column, and type annotations) and any affected contracts and validators; keep mappings in sync with the migration.
+3. Restart the app; Flyway applies the pending migration. R2DBC doesn't validate entity mappings at startup, so inconsistencies between code and schema will surface as runtime errors (connection failures, type mismatches) — caught in tests before production.
 
 ### Adding a user (local development)
 
 There is no registration endpoint. Insert directly, hashing the password with `BCryptPasswordEncoder`:
 
 ```sql
-INSERT INTO users (user_id, username, email, password_hash, is_active)
-VALUES (gen_random_uuid()::text, 'someuser', 'someuser@example.com', '$2a$10$...', TRUE);
-
-INSERT INTO user_roles (owner_id, role)
-SELECT u.id, 'USER' FROM users u WHERE u.username = 'someuser';
+INSERT INTO users (user_id, username, email, password_hash, is_active, roles)
+VALUES (gen_random_uuid()::text, 'someuser', 'someuser@example.com', '$2a$10$...', TRUE, ARRAY['USER']);
 ```
 
-`loadtest/seed-load-test-user.sql` is a working example.
+Note: `roles` is a native Postgres text array column (not a join table) — see the migration `V009__migrate_roles_to_array_column.sql`. `loadtest/seed-load-test-user.sql` is a working example.
 
 ## Deployment
 

@@ -130,7 +130,7 @@ grafana/
     └── loki-logs-detailed.json       # per-level log tables and drill-down
 ```
 
-The **Payment Core - Overview** dashboard (in the "Payment Core" folder) covers, in order: payment throughput and outcomes, payment/charge processing latency (P50/P95/P99), HTTP endpoint average latency, Resilience4j state (circuit breakers, retries, rate limiter permits, time limiter outcomes — see [docs/PERFORMANCE.md](PERFORMANCE.md)), infrastructure (HikariCP pool, JVM heap, GC pause, CPU), the Kafka producer/consumer pipeline, and links out to Jaeger for trace drill-down.
+The **Payment Core - Overview** dashboard (in the "Payment Core" folder) covers, in order: payment throughput and outcomes, payment/charge processing latency (P50/P95/P99), HTTP endpoint average latency, Resilience4j state (circuit breakers, retries, rate limiter permits, time limiter outcomes — see [docs/PERFORMANCE.md](PERFORMANCE.md)), infrastructure (R2DBC connection pool, JVM heap, GC pause, CPU), the Kafka producer/consumer pipeline, and links out to Jaeger for trace drill-down.
 
 The **Jaeger - Service Performance Monitor** dashboard covers the span-derived RED metrics (request rate, error rate, P50/P95/P99 duration by operation, filterable via an `operation` template variable) plus Jaeger's own internal operational health (spans received/saved/rejected/dropped, collector queue depth, collector and storage latency) — see the Service Performance Monitor section below for where these come from.
 

@@ -16,16 +16,18 @@ Steady-state runs are expected to hold p95 under 500 ms with an error rate below
 
 ## Database
 
-### Connection pool (HikariCP)
+### Connection pool (R2DBC)
 
-- `maximum-pool-size: 20`, `minimum-idle: 5`. Raised from the default 10 because the load profile (50 concurrent virtual users plus Kafka consumers sharing the pool) exhausted the smaller pool.
-- `connection-timeout: 20s`, `idle-timeout: 10m`, `max-lifetime: 30m`.
-- Server-side prepared statement caching is enabled (`cachePreparedStatements`, cache size 250, SQL limit 2048) so hot queries skip re-parsing.
+R2DBC uses `r2dbc-pool` for connection management:
 
-### Hibernate
+- `max-acquire-time: 3s`, `max-idle-time: 30m`, `max-life-time: 1h`, `initial-size: 10`, `max-size: 20`.
+- These values support the load profile (50 concurrent virtual users plus Kafka consumer threads sharing the pool without exhausting leases).
+- Connection lifetime management is simpler than JDBC HikariCP since R2DBC pools work on the async driver level rather than wrapping a blocking JDBC `DataSource`.
 
-- `jdbc.batch_size: 20` with `order_inserts` and `order_updates` enabled, so bursts of writes go out as batched statements instead of row-by-row round trips. Ordering also prevents foreign key violations when related rows are flushed together.
-- `ddl-auto: validate` means Hibernate does no schema work at runtime; Flyway handles it once at startup.
+### Database schema management
+
+- Flyway applies migrations once at startup; there is no automatic schema validation step the way Hibernate's `ddl-auto: validate` provided.
+- R2DBC entities use annotations (`@Table`, `@Column`, `@Id`, etc.) to map to tables and columns; these must stay in sync with the migrations. Schema drift will surface as runtime errors (INSERT/UPDATE/SELECT failures) rather than startup failures.
 
 ### Indexes
 

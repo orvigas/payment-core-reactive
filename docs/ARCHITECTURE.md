@@ -44,7 +44,7 @@ Stateless JWT authentication. `JwtAuthenticationFilter` runs once per request, e
 
 ### Repositories (`com.payment.repositories`)
 
-Spring Data JPA interfaces (`PaymentRepository`, `UserRepository`). No custom SQL beyond derived queries; the schema itself is owned by Flyway (see below).
+Spring Data R2DBC interfaces (`PaymentRepository`, `UserRepository`), which return `Mono<T>` and `Flux<T>` for non-blocking, reactive database access. No custom SQL beyond derived queries; the schema itself is owned by Flyway (see below).
 
 ### Error handling (`com.payment.errors`)
 
@@ -66,7 +66,7 @@ Indexes exist on `paymentId` (PK), `userId` (fetch a user's payments), and `stat
 
 ### User
 
-Users live in the `users` table (migration V007) with a serial internal `id` and a separate UUID `userId`. The UUID is what appears in JWT subjects and in `Payment.userId`; the serial key never leaves the database, so identifiers exposed to clients are not guessable or enumerable. `User` implements `UserDetails` directly, which avoids an adapter class between JPA and Spring Security. Roles (`USER`, `ADMIN`) are stored in a `user_roles` join table and fetched eagerly because they are needed on every authentication.
+Users live in the `users` table (migration V007) with a serial internal `id` and a separate UUID `userId`. The UUID is what appears in JWT subjects and in `Payment.userId`; the serial key never leaves the database, so identifiers exposed to clients are not guessable or enumerable. `User` implements `UserDetails` directly, which avoids an adapter class between Spring Security and the R2DBC entity. Roles (`USER`, `ADMIN`) are stored in a native Postgres text array column `users.roles` (migration V009, replacing the original `user_roles` join table, which R2DBC has no `@ElementCollection` annotation to map) and are loaded on every authentication.
 
 ### Payment lifecycle
 
@@ -106,7 +106,7 @@ Events are immutable Java Records serialized as JSON (`JsonSerializer` on the pr
 
 ## Database Schema Management
 
-Flyway owns the schema; Hibernate runs with `ddl-auto: validate` and only checks that entity mappings match what the migrations created, failing fast on drift instead of silently altering tables. Migrations V001 through V008 live in `src/main/resources/db/migration/` and are never edited after they have run — Flyway tracks checksums, so a modified migration breaks startup. Schema changes always mean a new `Vnnn__description.sql` file.
+Flyway owns the schema — it is the sole source of truth for the database structure. Migrations V001 through V010 live in `src/main/resources/db/migration/` and are never edited after they have run — Flyway tracks checksums, so a modified migration breaks startup. R2DBC entities are mapped to tables and columns via annotations (`@Table`, `@Column`, etc.); there is no automatic schema validation at startup, so inconsistencies surface as runtime errors (caught in tests before production). Schema changes always mean a new `Vnnn__description.sql` file, followed by corresponding updates to the entity annotations and any affected domain classes.
 
 For local development, `app.database.reset-on-startup` (default `true`) makes Flyway clean and re-migrate on every boot so the local schema can never drift from what is checked in. The operational implications of this flag are covered in [DEPLOYMENT.md](DEPLOYMENT.md).
 

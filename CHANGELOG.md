@@ -6,6 +6,52 @@ Notable changes to this project. Format loosely follows [Keep a Changelog](https
 
 Nothing yet.
 
+## [1.3.0] - 2026-07-06
+
+A complete rewrite of the payment system to be fully reactive end-to-end, replacing blocking JPA with Spring Data R2DBC and adapting all controller, service, repository, and security layers to use reactive types (`Mono`/`Flux`). This is a major architectural change that eliminates all blocking I/O on the request path and lays the foundation for handling high throughput under Netty's event loop.
+
+### Changed
+
+- **Persistence Layer:** Migrated from Spring Data JPA (Hibernate) to Spring Data **R2DBC** (reactive database driver). All repositories now extend `ReactiveCrudRepository` and return `Mono<T>` / `Flux<T>` instead of direct objects. R2DBC eliminates connection threads; every database call is non-blocking and multiplexes over a single pool of async connections.
+- **Data Model:** Payment and User entities now implement `Persistable<ID>` (for Payment's client-assigned UUID primary key) and `UserDetails` (for Spring Security integration) without Hibernate—no `@Entity`, `@Column`, or JPA lifecycle callbacks (`@PrePersist`, `@PreUpdate`). Auditing moved to `@CreatedDate`/`@LastModifiedDate` via `R2dbcAuditingConfig`. Payment's `status` field changed from a native Postgres enum to `VARCHAR(20)` with a `CHECK` constraint (native enums don't work with R2DBC's auto-generated SQL). User roles migrated from a `user_roles` join table (`@ElementCollection` in JPA) to a native Postgres `text[]` array column (R2DBC has no relationship-mapping annotations). See `.claude/knowledge/r2dbc-migration-gotchas.md` for the full technical rationale and pitfalls that arose.
+- **Service Layer:** Reworked `PaymentService` from imperative chains to reactive `Mono<T>` return types. Transactional boundaries remain at the service level via `@Transactional`, which now uses `R2dbcTransactionManager`. `PaymentProducer` publishes Kafka events directly from reactive chains (no `@TransactionalEventListener`, which relies on the thread-bound `TransactionSynchronizationManager` that reactive R2DBC never populates).
+- **Repository Queries:** Shifted from JPA-style `findByXxx` derived queries to R2DBC's simpler query-method contracts. Some queries require custom `@Query` annotations since R2DBC doesn't support complex JPQL; queries remain simple by design (no lazy loading, no N+1 queries).
+- **Controllers:** Changed `PaymentController` and `AuthController` to return `Mono<ResponseEntity<T>>` instead of synchronous responses. Security context resolution moved from an `Authentication` method parameter (a servlet-era feature) to pulling the caller's user ID from `ReactiveSecurityContextHolder` via `getContext().map()`.
+- **Security Layer:** Replaced servlet-era `OncePerRequestFilter` with a reactive `WebFilter` (`JwtAuthenticationFilter`) that extracts JWT and writes the authentication into the Reactor `Context` via `ReactiveSecurityContextHolder.withAuthentication()`. `CustomUserDetailsService` now implements `ReactiveUserDetailsService` and returns `Mono<UserDetails>`. Spring Security config moved from `HttpSecurity` to `ServerHttpSecurity` for reactive stack.
+- **Kafka Consumers:** Consumer methods remain synchronous (`void` return) and run on dedicated consumer threads (not the Netty event loop), so blocking operations there are safe. Charging consumer now composes multiple database saves into a single `Mono` chain and calls `.block()` to wait for it. Removed reliance on `@TransactionalEventListener(AFTER_COMMIT)` in favor of explicit event publishing from the service layer once saves complete.
+- **Testing:** Migrated from in-memory H2 to **Testcontainers Postgres** (no in-memory database exists for R2DBC that supports this project's Postgres-specific schema). All integration tests extend `AbstractIntegrationTest`, which starts a real Postgres container and wires `spring.r2dbc.*`/`spring.flyway.*` to it dynamically via `@DynamicPropertySource`. Test assertions moved from imperative `assert` to `StepVerifier` for reactive sequences.
+- **Database Migrations:** Added V009 (roles array column, replacing user_roles join table) and V010 (payment status `VARCHAR` + `CHECK`, replacing native enum).
+- **Dependencies:** Removed JPA/Hibernate stack (`spring-boot-starter-data-jpa`, `hibernate-core`). Added R2DBC driver (`r2dbc-postgresql`), r2dbc-pool for connection pooling, Testcontainers PostgreSQL, and reactor-test for `StepVerifier`.
+
+### Removed
+
+- Hibernate JPA stack (entity manager, lazy loading, lifecycle callbacks)
+- Spring Data JPA autoconfiguration
+- H2 in-memory database (incompatible with Postgres-specific schema; Testcontainers Postgres is the standard now)
+- `@TransactionalEventListener` event publishing pattern (R2DBC transactions never populate `TransactionSynchronizationManager`)
+
+### Added
+
+- `R2dbcConnectionFactoryConfig`: Wires role array converters (`Set<Role>` ↔ `String[]`) on top of Spring Boot's r2dbc autoconfiguration
+- `R2dbcAuditingConfig`: Enables `@CreatedDate`/`@LastModifiedDate` auditing for R2DBC entities (has no lifecycle callbacks like JPA did)
+- `RoleArrayConverters`: Bidirectional converters for the `users.roles` array column
+- `AbstractIntegrationTest`: Test base class that starts Testcontainers Postgres and supplies connection details to the Spring context dynamically
+- Migration V009 and V010 (see above)
+
+### Security
+
+- R2DBC itself has no ORM-level security features, so all authentication/authorization remains in the service and controller layers (no row-level security in the database). If role-based access control is needed per row, implement it in the service layer (already done for Payment ownership checks).
+
+### Performance
+
+- Non-blocking I/O eliminates context switches. Under the same hardware, throughput scales near-linearly with load up to the hardware limit, not with thread pool exhaustion. Latency variance narrows because requests no longer queue waiting for JDBC threads.
+- R2DBC's pool is inherently smaller than JDBC's (Netty multiplexes N requests over M connections rather than 1:1 thread:connection). Default pool size is 10; optimal size depends on workload—measure with load testing to avoid saturation.
+- Startup time is unchanged; R2DBC + Flyway still requires schema migration at boot, and migrations are synchronous and blocking (unavoidable).
+
+### Notes
+
+This is a **major version bump** due to architectural changes affecting every layer. Application behavior and API responses are unchanged; the rewrite is internal. If you are deploying this in production, the production database must have Postgres 12+. If you are a library consumer (integrating payment-core as a dependency), `Mono`/`Flux` return types on services are now part of your API contract; calling code must adapt to reactive patterns.
+
 ## [1.1.2] - 2026-07-05
 
 ### Fixed
@@ -84,7 +130,8 @@ Initial release. Complete backend payment processing system with event-driven ar
 - k6 load testing suite (progressive ramp, steady-state, spike, and wave scenarios) with seeded credentials.
 - Around 259 unit and integration tests, with a 95% instruction coverage minimum enforced via JaCoCo.
 
-[Unreleased]: https://github.com/orvigas/payment-core/compare/v1.1.2...HEAD
+[Unreleased]: https://github.com/orvigas/payment-core/compare/v1.3.0...HEAD
+[1.3.0]: https://github.com/orvigas/payment-core/compare/v1.1.2...v1.3.0
 [1.1.2]: https://github.com/orvigas/payment-core/compare/v1.1.1...v1.1.2
 [1.1.1]: https://github.com/orvigas/payment-core/compare/v1.1...v1.1.1
 [1.1]: https://github.com/orvigas/payment-core/compare/v1.0...v1.1

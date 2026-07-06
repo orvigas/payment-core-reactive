@@ -1,105 +1,123 @@
 package com.payment.models;
 
-import lombok.AllArgsConstructor;
-import lombok.Data;
-import lombok.NoArgsConstructor;
-import jakarta.persistence.*;
-import org.hibernate.annotations.JdbcTypeCode;
-import org.hibernate.type.SqlTypes;
 import java.math.BigDecimal;
 import java.time.LocalDateTime;
+import java.util.UUID;
+
+import org.springframework.data.annotation.CreatedDate;
+import org.springframework.data.annotation.Id;
+import org.springframework.data.annotation.LastModifiedDate;
+import org.springframework.data.annotation.PersistenceCreator;
+import org.springframework.data.annotation.Transient;
+import org.springframework.data.domain.Persistable;
+import org.springframework.data.relational.core.mapping.Column;
+import org.springframework.data.relational.core.mapping.Table;
+
+import lombok.Getter;
+import lombok.Setter;
+import lombok.ToString;
 
 /**
- * JPA entity representing a payment transaction.
+ * R2DBC entity representing a payment transaction, mapped to the {@code payments} table.
  *
- * <p>This entity maps to the 'payments' table in the database and represents a single payment
- * transaction. It includes comprehensive audit trails with automatic timestamp management and
- * database indexes for optimal query performance.
+ * <p>A payment transitions through the following statuses: PENDING &rarr; PROCESSING &rarr;
+ * COMPLETED, with optional REFUNDED or FAILED states for terminal conditions.
  *
- * <p>A payment transitions through the following statuses: PENDING → PROCESSING → COMPLETED,
- * with optional REFUNDED or FAILED states for terminal conditions.
+ * <p>{@code status} maps to a plain {@code VARCHAR} column with a {@code CHECK} constraint (see
+ * {@code V010__convert_payment_status_to_varchar.sql}), not a native Postgres enum type -
+ * Spring Data R2DBC pre-declares each bind parameter's wire type independently of any
+ * driver-level codec, so a native enum column's codec is never actually consulted and every
+ * insert/update fails. VARCHAR with a CHECK constraint gives the same "invalid values rejected by
+ * the database" guarantee without fighting that gap.
  *
- * @author Orlando Villegas (orvigas@gmail.com)
- * @version 1.0.0
+ * <p>{@code paymentId} is assigned by the application, not the database, before the first save.
+ * Spring Data R2DBC normally decides insert-vs-update by checking whether the {@code @Id} field
+ * is null, which would misread every save of a fresh payment as an update. Implementing
+ * {@link Persistable} and tracking "new" through which constructor built the instance - the
+ * no-args constructor for payments created in this process, the {@link PersistenceCreator}
+ * constructor when a row is read back from the database - avoids that. That same {@code isNew()}
+ * flag also drives {@code createdAt}/{@code updatedAt}: {@link R2dbcAuditingConfig} enables
+ * auditing, so both timestamps are set automatically on insert and {@code updatedAt} alone is
+ * refreshed on every subsequent save - the R2DBC equivalent of Hibernate's
+ * {@code @PrePersist}/{@code @PreUpdate} callbacks.
+ *
+ * @author orvigas@gmail.com
  */
-@Entity
-@Table(name = "payments", indexes = {
-    @Index(name = "idx_user_id", columnList = "user_id"),
-    @Index(name = "idx_status", columnList = "status"),
-    @Index(name = "idx_created_at", columnList = "created_at")
-})
-@Data
-@NoArgsConstructor
-@AllArgsConstructor
-public class Payment {
+@Table("payments")
+@Getter
+@Setter
+@ToString
+public class Payment implements Persistable<String> {
 
-    /** Unique identifier for the payment (UUID). */
-    @Id
-    @GeneratedValue(strategy = GenerationType.UUID)
-    @Column(name = "payment_id")
-    private String paymentId;
+  @Id
+  @Column("payment_id")
+  private String paymentId;
 
-    /** Identifier of the user initiating the payment. */
-    @Column(name = "user_id", nullable = false)
-    private String userId;
+  @Column("user_id")
+  private String userId;
 
-    /** Transaction amount in the specified currency. */
-    @Column(name = "amount", nullable = false)
-    private BigDecimal amount;
+  private BigDecimal amount;
 
-    /** ISO 4217 three-letter currency code. */
-    @Column(name = "currency", nullable = false, length = 3)
-    private String currency;
+  private String currency;
 
-    /** Identifier of the merchant receiving the payment. */
-    @Column(name = "merchant", nullable = false)
-    private String merchant;
+  private String merchant;
 
-    /**
-     * Current status of the payment (PENDING, PROCESSING, COMPLETED, FAILED, REFUNDED).
-     *
-     * <p>The status column is a native Postgres enum ({@code payment_status}, see
-     * V001__initial_schema.sql), not a plain varchar, so it needs {@code NAMED_ENUM} to bind
-     * correctly - plain {@code @Enumerated(STRING)} sends a varchar parameter and Postgres
-     * rejects the implicit cast.
-     */
-    @Enumerated(EnumType.STRING)
-    @JdbcTypeCode(SqlTypes.NAMED_ENUM)
-    @Column(name = "status", nullable = false)
-    private PaymentStatus status;
+  private PaymentStatus status;
 
-    /** Optional description of the payment. */
-    @Column(name = "description")
-    private String description;
+  private String description;
 
-    /** Timestamp when the payment was created (immutable). */
-    @Column(name = "created_at", nullable = false, updatable = false)
-    private LocalDateTime createdAt;
+  @CreatedDate
+  @Column("created_at")
+  private LocalDateTime createdAt;
 
-    /** Timestamp when the payment was last updated. */
-    @Column(name = "updated_at")
-    private LocalDateTime updatedAt;
+  @LastModifiedDate
+  @Column("updated_at")
+  private LocalDateTime updatedAt;
 
-    /** Timestamp when the payment was completed or refunded. */
-    @Column(name = "completed_at")
-    private LocalDateTime completedAt;
+  @Column("completed_at")
+  private LocalDateTime completedAt;
 
-    /**
-     * Lifecycle callback executed before entity persistence. Sets initial timestamps and default
-     * status.
-     */
-    @PrePersist
-    protected void onCreate() {
-        createdAt = LocalDateTime.now();
-        updatedAt = LocalDateTime.now();
-        status = PaymentStatus.PENDING;
-    }
+  @Transient
+  private final boolean isNew;
 
-    /**
-     * Lifecycle callback executed before entity update. Updates the modification timestamp.
-     */
-    @PreUpdate
-    protected void onUpdate() {
-        updatedAt = LocalDateTime.now();
-    }
+  /**
+   * Creates a new payment in PENDING status, not yet persisted. {@code createdAt}/{@code
+   * updatedAt} are left null here - the auditing listener fills them in on save.
+   */
+  public Payment() {
+    this.paymentId = UUID.randomUUID().toString();
+    this.status = PaymentStatus.PENDING;
+    this.isNew = true;
+  }
+
+  /**
+   * Reconstructs a payment already stored in the database. Used by the R2DBC mapping layer when
+   * reading a row - application code should use the no-args constructor instead.
+   */
+  @PersistenceCreator
+  public Payment(String paymentId, String userId, BigDecimal amount, String currency, String merchant,
+      PaymentStatus status, String description, LocalDateTime createdAt, LocalDateTime updatedAt,
+      LocalDateTime completedAt) {
+    this.paymentId = paymentId;
+    this.userId = userId;
+    this.amount = amount;
+    this.currency = currency;
+    this.merchant = merchant;
+    this.status = status;
+    this.description = description;
+    this.createdAt = createdAt;
+    this.updatedAt = updatedAt;
+    this.completedAt = completedAt;
+    this.isNew = false;
+  }
+
+  @Override
+  public String getId() {
+    return paymentId;
+  }
+
+  @Override
+  public boolean isNew() {
+    return isNew;
+  }
 }

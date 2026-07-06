@@ -27,7 +27,6 @@
     <lombok.version>1.18.38</lombok.version>
     <mockito.version>5.2.0</mockito.version>
     <postgresql.version>42.7.11</postgresql.version>
-    <h2.version>2.3.232</h2.version>
     <flyway.version>11.7.2</flyway.version>
     <!-- Spring & Spring Boot Ecosystem -->
     <spring.kafka.version>3.3.16</spring.kafka.version>
@@ -48,10 +47,10 @@
   </properties>
 
   <dependencies>
-    <!-- Spring Web -->
+    <!-- Spring WebFlux -->
     <dependency>
       <groupId>org.springframework.boot</groupId>
-      <artifactId>spring-boot-starter-web</artifactId>
+      <artifactId>spring-boot-starter-webflux</artifactId>
     </dependency>
 
     <!-- Validation -->
@@ -60,13 +59,20 @@
       <artifactId>spring-boot-starter-validation</artifactId>
     </dependency>
 
-    <!-- Spring Data JPA -->
+    <!-- Spring Data R2DBC -->
     <dependency>
       <groupId>org.springframework.boot</groupId>
-      <artifactId>spring-boot-starter-data-jpa</artifactId>
+      <artifactId>spring-boot-starter-data-r2dbc</artifactId>
     </dependency>
 
-    <!-- PostgreSQL Driver -->
+    <!-- R2DBC Postgres driver (runtime traffic) -->
+    <dependency>
+      <groupId>org.postgresql</groupId>
+      <artifactId>r2dbc-postgresql</artifactId>
+      <scope>runtime</scope>
+    </dependency>
+
+    <!-- PostgreSQL JDBC driver, used only by Flyway to run migrations at startup -->
     <dependency>
       <groupId>org.postgresql</groupId>
       <artifactId>postgresql</artifactId>
@@ -131,18 +137,42 @@
       <scope>test</scope>
     </dependency>
 
-    <!-- H2 Database for Tests -->
+    <!-- Reactor test utilities (StepVerifier) -->
     <dependency>
-      <groupId>com.h2database</groupId>
-      <artifactId>h2</artifactId>
-      <version>${h2.version}</version>
+      <groupId>io.projectreactor</groupId>
+      <artifactId>reactor-test</artifactId>
+      <scope>test</scope>
+    </dependency>
+
+    <!-- Testcontainers: real Postgres for reactive repository/integration tests -->
+    <dependency>
+      <groupId>org.testcontainers</groupId>
+      <artifactId>testcontainers</artifactId>
+      <scope>test</scope>
+    </dependency>
+
+    <dependency>
+      <groupId>org.testcontainers</groupId>
+      <artifactId>junit-jupiter</artifactId>
+      <scope>test</scope>
+    </dependency>
+
+    <dependency>
+      <groupId>org.testcontainers</groupId>
+      <artifactId>postgresql</artifactId>
+      <scope>test</scope>
+    </dependency>
+
+    <dependency>
+      <groupId>org.springframework.boot</groupId>
+      <artifactId>spring-boot-testcontainers</artifactId>
       <scope>test</scope>
     </dependency>
 
     <!-- SpringDoc OpenAPI -->
     <dependency>
       <groupId>org.springdoc</groupId>
-      <artifactId>springdoc-openapi-starter-webmvc-ui</artifactId>
+      <artifactId>springdoc-openapi-starter-webflux-ui</artifactId>
       <version>${springdoc.version}</version>
     </dependency>
 
@@ -162,6 +192,14 @@
     <dependency>
       <groupId>io.github.resilience4j</groupId>
       <artifactId>resilience4j-retry</artifactId>
+      <version>${resilience4j.version}</version>
+    </dependency>
+
+    <!-- Lets the CircuitBreaker/Retry/TimeLimiter/RateLimiter annotations decorate
+         Mono/Flux-returning methods instead of just CompletableFuture ones -->
+    <dependency>
+      <groupId>io.github.resilience4j</groupId>
+      <artifactId>resilience4j-reactor</artifactId>
       <version>${resilience4j.version}</version>
     </dependency>
 

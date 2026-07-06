@@ -75,12 +75,12 @@
   <logger name="org.apache.kafka" level="INFO" />
   <logger name="kafka" level="INFO" />
 
-  <!-- Hibernate itself is noisy at DEBUG; keep SQL statements visible -->
-  <logger name="org.hibernate" level="WARN" />
-  <logger name="org.hibernate.SQL" level="DEBUG" />
-  <!-- Bind parameter values (payment amounts, user IDs, etc.) now flow to Loki, so keep this
-       at WARN rather than TRACE to avoid shipping that data to a centralized log store. -->
-  <logger name="org.hibernate.type.descriptor.sql.BasicBinder" level="WARN" />
+  <!-- r2dbc-postgresql logs query text at DEBUG; bind parameter values (payment amounts, user
+       IDs, etc.) only show up at TRACE. Keep this at WARN, same discipline JPA's BasicBinder
+       logger had, so that data never flows to Loki. -->
+  <logger name="io.r2dbc.postgresql.QUERY" level="WARN" />
+  <logger name="io.r2dbc.postgresql.PARAM" level="WARN" />
+  <logger name="org.springframework.r2dbc" level="INFO" />
 
   <logger name="org.postgresql" level="INFO" />
   <logger name="io.github.resilience4j" level="DEBUG" />

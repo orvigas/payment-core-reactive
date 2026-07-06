@@ -26,31 +26,26 @@ spring:
   application:
     name: payment-core
 
-  # PostgreSQL database connection configuration
-  datasource:
-    # Connection URL for the PostgreSQL database
-    url: jdbc:postgresql://localhost:5432/payment_db
-    # Database user credentials
+  # R2DBC connection used for all runtime (request-path) database access
+  r2dbc:
+    url: r2dbc:postgresql://postgres:5432/payment_db
     username: postgres
     password: postgres
-    # JDBC driver for PostgreSQL
-    driver-class-name: org.postgresql.Driver
-    hikari:
-      maximum-pool-size: 20 # Max connections (increase from default 10)
-      minimum-idle: 5 # Min idle connections
-      idle-timeout: 600000 # 10 minutes
-      connection-timeout: 20000 # 20 seconds
-      max-lifetime: 1800000 # 30 minutes
-      auto-commit: true
-      data-source-properties:
-        cachePreparedStatements: true
-        preparedStatementCacheSize: 250
-        preparedStatementCacheSqlLimit: 2048
+    pool:
+      enabled: true
+      initial-size: 5
+      max-size: 20
+      max-idle-time: 10m
 
-  # Flyway schema migrations - source of truth for the database schema, replacing
-  # Hibernate's auto-DDL. Scripts live in src/main/resources/db/migration.
+  # Flyway still runs migrations over a plain JDBC connection - R2DBC has no migration
+  # tooling of its own, and this only runs once at startup, before the R2DBC pool above
+  # serves any request traffic. Spring Boot builds this JDBC connection from the
+  # url/user/password below since there is no javax.sql.DataSource bean anymore.
   flyway:
     enabled: true
+    url: jdbc:postgresql://postgres:5432/payment_db
+    user: postgres
+    password: postgres
     locations: classpath:db/migration
     # Lets Flyway adopt a database that already has objects in it (e.g. one created by an
     # older ddl-auto run) instead of failing because the schema history table is missing.
@@ -61,41 +56,10 @@ spring:
     # isn't a disposable local instance.
     clean-disabled: false
 
-  # JPA and Hibernate configuration
-  jpa:
-    hibernate:
-      # Schema is owned by Flyway migrations now; Hibernate only checks that entity mappings
-      # match what Flyway created and fails fast on drift instead of silently altering tables.
-      ddl-auto: validate
-    # Disable SQL logging to reduce noise in development
-    show-sql: false
-    properties:
-      hibernate:
-        # Use PostgreSQL dialect for optimal SQL generation
-        dialect: org.hibernate.dialect.PostgreSQLDialect
-        # Format SQL output for better readability in logs
-        "[format_sql]": true
-        jdbc:
-          # Batch multiple inserts to reduce database round-trips
-          "[batch_size]": 20
-        # Preserve the order of inserts to prevent foreign key constraint violations
-        "[order_inserts]": true
-        # Preserve the order of updates to maintain data consistency
-        "[order_updates]": true
-
-  # Security configuration for Spring Security filters
-  security:
-    filter:
-      # Set JWT filter priority before other security filters
-      order: 5
-
 # Server configuration
 server:
   # HTTP port for the application
   port: 8080
-  servlet:
-    # Root context path for all endpoints
-    context-path: /
 
 # Actuator and monitoring configuration
 management:
